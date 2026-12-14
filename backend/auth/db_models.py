@@ -23,7 +23,7 @@ from config.settings import get_settings
 _settings = get_settings()
 _connect_args = {"check_same_thread": False} if _settings.database_url.startswith("sqlite") else {}
 Base = declarative_base()
-engine = create_engine(_settings.database_url, connect_args=_connect_args)
+engine = create_engine(_settings.database_url, connect_args=_connect_args, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 

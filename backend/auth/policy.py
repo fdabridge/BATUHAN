@@ -39,13 +39,15 @@ def get_policy(db: Session) -> dict[str, bool]:
     return {key: bool(rows[key].enabled) for key in DEFAULT_POLICY}
 
 
-def policy_enabled(db: Session, key: str) -> bool:
+def policy_enabled(db: Session, key: str, *, initialize: bool = True) -> bool:
     """Read one current policy value."""
     from auth.db_models import PlatformPolicy
     if key not in DEFAULT_POLICY:
         raise KeyError(f"Unknown platform policy: {key}")
     row = db.query(PlatformPolicy).filter_by(key=key).first()
     if row is None:
+        if not initialize:
+            return DEFAULT_POLICY[key]
         row = PlatformPolicy(key=key, enabled=DEFAULT_POLICY[key])
         db.add(row)
         db.commit()

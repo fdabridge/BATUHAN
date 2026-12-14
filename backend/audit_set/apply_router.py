@@ -4,6 +4,7 @@ POST /apply — no authentication required.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+import logging
 import mimetypes
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ from pydantic import BaseModel, ValidationError
 from typing import Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import func
+from sqlalchemy.exc import DBAPIError, OperationalError
 from passlib.context import CryptContext
 
 from audit_set.db_models import (
@@ -36,6 +38,7 @@ from storage.document_store import delete as store_delete, upload as store_uploa
 from site_addresses import additional_sites
 
 router = APIRouter(prefix="/apply", tags=["application"])
+logger = logging.getLogger(__name__)
 pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 ALLOWED_STANDARDS = {"QMS", "EMS", "OHSMS", "FSMS", "ISMS", "MDQMS", "ABMS", "ENMS"}
@@ -203,46 +206,28 @@ async def _read_company_documents(
     return documents
 
 
-def _submit_application(
-    payload: ClientApplicationSchema,
-    audit_db: Session,
-    auth_db: Session,
-    company_documents: list[CompanyDocumentUpload] | None = None,
-):
-    expected_document_count = len(company_documents or [])
-    # Validate
-    bad_standards = [s for s in payload.standards if s not in ALLOWED_STANDARDS]
-    if bad_standards:
-        raise HTTPException(400, f"Unknown standards: {bad_standards}")
-    if payload.audit_type not in ALLOWED_AUDIT_TYPES:
-        raise HTTPException(400, f"Invalid audit_type: {payload.audit_type}")
-    if not payload.standards:
-        raise HTTPException(400, "At least one standard is required")
-
+def _read_submission_inputs(payload: ClientApplicationSchema, db: Session):
+    """Resolve all preflight data without writing, so it can be retried safely."""
     # Check email not already registered
-    existing = auth_db.query(PlatformUser).filter_by(
+    existing = db.query(PlatformUser).filter_by(
         email=payload.representative_email
     ).first()
     if existing:
-        # Allow re-application if the linked audit set has been deleted
-        # (common during testing / cancelled applications). Otherwise block.
-        if existing.audit_set_id:
-            linked_set = audit_db.query(AuditSet).filter_by(id=existing.audit_set_id).first()
-            if linked_set:
-                raise HTTPException(
-                    409,
-                    "An account with this email already exists. "
-                    "Please log in to your client portal, or contact IFC Global if you need help.",
-                )
-        # Stale user with no valid audit set — clean it up and proceed
-        auth_db.delete(existing)
-        auth_db.commit()
+        # Only obsolete client accounts may be replaced by a public application.
+        if existing.role != "client" or (
+            existing.audit_set_id and db.get(AuditSet, existing.audit_set_id) is not None
+        ):
+            raise HTTPException(
+                409,
+                "An account with this email already exists. "
+                "Please log in to your client portal, or contact IFC Global if you need help.",
+            )
 
     # Resolve consultant by username (case-insensitive) if a code was supplied
     consultant_id: str | None = None
     if payload.consultant_code:
         consultant_user = (
-            auth_db.query(PlatformUser)
+            db.query(PlatformUser)
             .filter(
                 PlatformUser.role == "consultant",
                 PlatformUser.is_active == True,
@@ -255,8 +240,65 @@ def _submit_application(
         consultant_id = consultant_user.id
 
     # Compute next plan_number (matches service-layer convention: COALESCE(MAX, 1599) + 1)
-    max_plan = audit_db.query(func.max(AuditSet.plan_number)).scalar() or 1599
-    plan_number = max_plan + 1
+    max_plan = db.query(func.max(AuditSet.plan_number)).scalar() or 1599
+    requires_activation = policy_enabled(db, CLIENT_EMAIL_VERIFICATION, initialize=False)
+    return existing, consultant_id, max_plan + 1, requires_activation
+
+
+def _is_database_unavailable(exc: DBAPIError) -> bool:
+    return exc.connection_invalidated or isinstance(exc, OperationalError)
+
+
+def _submit_application(
+    payload: ClientApplicationSchema,
+    db: Session,
+    company_documents: list[CompanyDocumentUpload] | None = None,
+):
+    try:
+        return _persist_application(payload, db, company_documents)
+    except DBAPIError as exc:
+        if not _is_database_unavailable(exc):
+            raise
+        db.rollback()
+        # Driver errors can contain the statement and applicant data; do not log them.
+        logger.warning("Client application could not be confirmed: database unavailable")
+        raise HTTPException(
+            503,
+            "We couldn't confirm your application because the service is temporarily unavailable. "
+            "Your form is still filled in. Please contact IFC Global to check whether your "
+            "application was received before submitting again.",
+        ) from exc
+
+
+def _persist_application(
+    payload: ClientApplicationSchema,
+    db: Session,
+    company_documents: list[CompanyDocumentUpload] | None,
+):
+    expected_document_count = len(company_documents or [])
+    bad_standards = [s for s in payload.standards if s not in ALLOWED_STANDARDS]
+    if bad_standards:
+        raise HTTPException(400, f"Unknown standards: {bad_standards}")
+    if payload.audit_type not in ALLOWED_AUDIT_TYPES:
+        raise HTTPException(400, f"Invalid audit_type: {payload.audit_type}")
+    if not payload.standards:
+        raise HTTPException(400, "At least one standard is required")
+
+    try:
+        existing, consultant_id, plan_number, requires_activation = _read_submission_inputs(payload, db)
+    except DBAPIError as exc:
+        if not exc.connection_invalidated:
+            raise
+        # Pre-ping protects checkout; this handles a drop during the read-only queries.
+        db.rollback()
+        logger.warning("Retrying client application preflight after a database disconnect")
+        existing, consultant_id, plan_number, requires_activation = _read_submission_inputs(payload, db)
+
+    # Both tables are in the same database. Keep account replacement, the new
+    # application and its new user together in one transaction, with no write replay.
+    if existing is not None:
+        db.delete(existing)
+        db.flush()  # release the email's unique key inside the same transaction
 
     # Build sites list — prefer detailed entries, fall back to count-only stubs
     sites: list[dict] = []
@@ -338,11 +380,12 @@ def _submit_application(
             "subcontractors_in_scope":    True,
         },
     )
-    audit_db.add(audit_set)
-    audit_db.flush()   # get audit_set.id
+    db.add(audit_set)
+    db.flush()   # get audit_set.id
+    audit_set_id = audit_set.id
 
     # Auto-create stages so the CB stage-planning panel renders immediately
-    _create_auto_stages(audit_db, audit_set, None)
+    _create_auto_stages(db, audit_set, None)
 
     # Log status event
     event = AuditSetStatusEvent(
@@ -352,7 +395,7 @@ def _submit_application(
         triggered_by="client_portal",
         notes="Application submitted via client portal",
     )
-    audit_db.add(event)
+    db.add(event)
 
     # Create client PlatformUser
     temp_password = _generate_password()
@@ -363,18 +406,19 @@ def _submit_application(
         full_name=payload.representative_name,
         role="client",
         is_active=True,
-        is_activated=not policy_enabled(auth_db, CLIENT_EMAIL_VERIFICATION),
-        audit_set_id=audit_set.id,
+        is_activated=not requires_activation,
+        audit_set_id=audit_set_id,
     )
-    auth_db.add(user)
+    db.add(user)
 
     # Persist application evidence before the application becomes visible to
     # planners. The metadata row and audit-set row are committed together.
     stored_refs: list[str] = []
     document_manifest: list[dict] = []
     persisted_document_count = 0
+    commit_started = False
     try:
-        auth_db.flush()  # assign the client user id for uploader traceability
+        db.flush()  # assign the client user id for uploader traceability
         for document in company_documents or []:
             document_id = str(uuid.uuid4())
             relative_path = (
@@ -399,7 +443,7 @@ def _submit_application(
                     "uploader_role": "client",
                 }
             )
-            audit_db.add(
+            db.add(
                 AuditSetCompanyDocument(
                     id=document_id,
                     audit_set_id=audit_set.id,
@@ -424,9 +468,9 @@ def _submit_application(
         # Flush and verify the metadata manifest before exposing the application
         # to planners. This catches any partial multipart/persistence failure
         # while the application and uploaded objects can still be rolled back.
-        audit_db.flush()
+        db.flush()
         persisted_document_count = (
-            audit_db.query(AuditSetCompanyDocument)
+            db.query(AuditSetCompanyDocument)
             .filter_by(audit_set_id=audit_set.id)
             .count()
         )
@@ -435,15 +479,21 @@ def _submit_application(
                 "Company document manifest mismatch: "
                 f"expected {expected_document_count}, persisted {persisted_document_count}"
             )
-        audit_db.commit()
+        commit_started = True
+        db.commit()
     except Exception as exc:
-        audit_db.rollback()
-        auth_db.rollback()
-        for storage_ref in stored_refs:
-            try:
-                store_delete(storage_ref)
-            except Exception:
-                pass
+        db.rollback()
+        database_unavailable = isinstance(exc, DBAPIError) and _is_database_unavailable(exc)
+        # If the connection failed during commit, PostgreSQL may have committed
+        # before the acknowledgement was lost. Keep objects that may be referenced.
+        if not (commit_started and database_unavailable):
+            for storage_ref in stored_refs:
+                try:
+                    store_delete(storage_ref)
+                except Exception:
+                    pass
+        if database_unavailable:
+            raise
         if isinstance(exc, HTTPException):
             raise
         raise HTTPException(
@@ -451,16 +501,13 @@ def _submit_application(
             "The application documents could not be stored. No application was submitted.",
         ) from exc
 
-    audit_db.refresh(audit_set)
-    auth_db.commit()
-
     # Send welcome email — best-effort; a Resend outage must not fail the submission.
     try:
         send_client_welcome(
             to=payload.representative_email,
             full_name=payload.representative_name,
             temp_password=temp_password,
-            audit_set_id=audit_set.id,
+            audit_set_id=audit_set_id,
         )
     except Exception:
         pass
@@ -468,20 +515,20 @@ def _submit_application(
     # New verified-mode accounts receive an activation code immediately. If
     # delivery is temporarily unavailable they can request a fresh code from
     # the activation screen after logging in.
-    if not user.is_activated:
+    if requires_activation:
         try:
             code, code_hash, expires_at = generate_otp()
             if send_otp_code(
-                to=user.email,
-                full_name=user.full_name,
+                to=payload.representative_email,
+                full_name=payload.representative_name,
                 otp=code,
                 document_label="client account activation",
             ):
-                user.activation_email = user.email
+                user.activation_email = payload.representative_email
                 user.activation_otp_hash = code_hash
                 user.activation_otp_expires_at = expires_at
                 user.activation_otp_attempts = 0
-                auth_db.commit()
+                db.commit()
         except Exception:
             pass
 
@@ -507,11 +554,10 @@ def _submit_application(
 @router.post("")
 def submit_application(
     payload: ClientApplicationSchema,
-    audit_db: Session = Depends(get_audit_db),
-    auth_db: Session = Depends(get_auth_db),
+    db: Session = Depends(get_audit_db),
 ):
     """Backward-compatible JSON submission for applications without files."""
-    return _submit_application(payload, audit_db, auth_db)
+    return _submit_application(payload, db)
 
 
 @router.post("/with-documents")
@@ -519,8 +565,7 @@ async def submit_application_with_documents(
     application: str = Form(...),
     company_documents: list[UploadFile] = File(default=[]),
     company_document_count: Optional[int] = Form(default=None),
-    audit_db: Session = Depends(get_audit_db),
-    auth_db: Session = Depends(get_auth_db),
+    db: Session = Depends(get_audit_db),
 ):
     """Submit an application and its final, client-selected document set."""
     try:
@@ -535,7 +580,7 @@ async def submit_application_with_documents(
             f"Expected {company_document_count}, received {len(documents)}. "
             "Please select the files again and resubmit.",
         )
-    return _submit_application(payload, audit_db, auth_db, documents)
+    return _submit_application(payload, db, documents)
 
 
 @router.get("/consultants")
