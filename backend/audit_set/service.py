@@ -7,9 +7,10 @@ import math
 import re
 import uuid
 import logging
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
+from fastapi import HTTPException
 from sqlalchemy import cast, func, or_, String
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -690,13 +691,7 @@ def _auto_populate_ea_fields(audit_set: AuditSet) -> None:
     available, so legacy audit sets created before auto-derive still benefit."""
     if (not audit_set.required_scope) and audit_set.standards and (audit_set.scope_en or audit_set.scope_tr):
         try:
-            audit_set.required_scope = derive_required_scope(
-                standards=audit_set.standards or [],
-                scope_tr=audit_set.scope_tr,
-                scope_en=audit_set.scope_en,
-                ea_code=audit_set.ea_code,
-                application_data=audit_set.application_data,
-            )
+            audit_set.required_scope = _initial_planning_scope(audit_set)
         except Exception as exc:                                     # pragma: no cover
             logger.warning("[AuditSet] auto-derive in _auto_populate_ea_fields failed: %s", exc)
             return
@@ -709,6 +704,26 @@ def _auto_populate_ea_fields(audit_set: AuditSet) -> None:
         audit_set.ea_category = derived_category
     if not audit_set.ea_technical_area and derived_technical_area:
         audit_set.ea_technical_area = derived_technical_area
+
+
+def _service_ea_candidates(text: str) -> list[str]:
+    """Match work performed, not a product mention or a company name."""
+    candidates = []
+    if re.search(
+        r"\b(?:install(?:ation|ing|s)?|montaj)\b.{0,55}\b(?:electronic security|security systems?|"
+        r"alarm systems?|cctv|access control|elektronik güvenlik|alarm sistem)", text
+    ) or re.search(
+        r"\b(?:electronic security|security systems?|alarm systems?|cctv|access control|"
+        r"elektronik güvenlik|alarm sistem\w*)\b.{0,35}\b(?:installation|montaj\w*|kurulum\w*)\b", text
+    ):
+        candidates.append("EA 28")
+    if re.search(
+        r"\b(?:general cleaning|building cleaning|cleaning services?|reception (?:and information desk )?"
+        r"(?:staff|personnel|services?)|provision of personnel|staffing services?|"
+        r"genel temizlik|temizlik hizmet\w*|personel temini|danışma hizmet\w*)\b", text
+    ):
+        candidates.append("EA 35")
+    return candidates
 
 
 def derive_required_scope(
@@ -724,7 +739,7 @@ def derive_required_scope(
     Returns a dict keyed by the ISO standard name:
       {"ISO 22000": {"type": "food", "codes": ["CI", "CIV"]}, ...}
     """
-    haystack = f"{scope_tr or ''} {scope_en or ''}".lower()
+    haystack = " ".join(f"{scope_tr or ''} {scope_en or ''}".lower().split())
     app_data = application_data or {}
     result: dict = {}
 
@@ -776,10 +791,10 @@ def derive_required_scope(
             if ea_code:
                 codes = _split_ea_codes(ea_code)
             else:
-                codes = [
+                codes = _unique_preserve([
                     ea for ea, kws in _SCOPE_TO_EA_KW.items()
                     if any(kw in haystack for kw in kws)
-                ]
+                ] + _service_ea_candidates(haystack))
 
             # ── Select the correct per-standard EA risk table ──────────────────
             if "9001" in norm:
@@ -834,6 +849,62 @@ def derive_required_scope(
 
     logger.info("[AuditSet] derive_required_scope → %s", result)
     return result
+
+
+def _scope_for(audit_set: AuditSet) -> dict:
+    return derive_required_scope(
+        standards=audit_set.standards or [],
+        scope_tr=audit_set.scope_tr,
+        scope_en=audit_set.scope_en,
+        ea_code=audit_set.ea_code,
+        application_data=audit_set.application_data,
+    )
+
+
+def _in_scope_review(audit_set: AuditSet) -> bool:
+    return bool(
+        audit_set.submitted_via_portal
+        and audit_set.workflow_status in {"pending_review", "in_planning"}
+        and audit_set.status in {"draft", "planning"}
+    )
+
+
+def _initial_planning_scope(audit_set: AuditSet) -> dict:
+    scope = _scope_for(audit_set)
+    if _in_scope_review(audit_set) and not audit_set.ea_code:
+        # A fee/date save or automatic calculation is not planner confirmation.
+        for entry in scope.values():
+            if entry["type"] == "ea":
+                entry["codes"] = []
+    return scope
+
+
+def pending_scope_suggestions(audit_set: AuditSet) -> dict | None:
+    """Re-evaluate empty EA rows on read, including applications predating this release."""
+    if not _in_scope_review(audit_set) or audit_set.ea_code:
+        return None
+    current = audit_set.required_scope or {}
+    if ea_code_from_required_scope(current):
+        return None
+    scope = _scope_for(audit_set)
+    if not any(row["type"] == "ea" for row in scope.values()):
+        return None
+    for iso, row in scope.items():
+        if row["type"] == "ea":
+            # Risk is a separate decision. Do not present a fallback as verified.
+            row.pop("risk", None)
+        elif iso in current:
+            scope[iso] = current[iso]
+    return scope
+
+
+def _planning_risk(iso: str, scope: dict) -> str:
+    entry = scope.get(iso) or {}
+    if entry.get("type") == "ea" and entry.get("codes"):
+        risk = entry.get("risk")
+        if risk in ("High", "Medium", "Low") or (iso == "ISO 14001" and risk == "Limited"):
+            return risk
+    return "Medium"
 
 
 # ---------------------------------------------------------------------------
@@ -915,12 +986,13 @@ def _run_calculation(audit_set: AuditSet) -> dict | None:
                     num_seus          = s.get("seu_count")
                     break
 
-        # ── Default sector classifications (Medium) ───────────────────────
+        # Per-standard planner classifications; keep the legacy fallback for unscoped rows.
+        scope = audit_set.required_scope or {}
         classifications = [
             StandardClassification(
                 standard=iso_name,
                 sector_name="Unknown",
-                category="Medium",
+                category=_planning_risk(iso_name, scope),
             )
             for iso_name in standards
         ]
@@ -1172,28 +1244,21 @@ def quick_calculate(db: Session, audit_set_id: str, data: QuickCalcSchema) -> Au
     # Ensure required_scope is populated before calculation so food chain
     # categories (ISO 22000 / FSSC) flow into the engine on legacy records.
     if not audit_set.required_scope:
-        audit_set.required_scope = derive_required_scope(
-            standards=audit_set.standards or [],
-            scope_tr=audit_set.scope_tr,
-            scope_en=audit_set.scope_en,
-            ea_code=audit_set.ea_code,
-            application_data=audit_set.application_data,
-        )
+        audit_set.required_scope = _initial_planning_scope(audit_set)
 
     result = _run_calculation(audit_set)
     if not result:
         logger.warning("[AuditSet] quick_calculate: engine returned None for id=%s", audit_set_id)
         return audit_set  # return as-is without crashing
 
-    audit_set.man_day_result = result
-    audit_set.effective_employees = int(round(result.get("eps", 0)))
-    audit_set.risk_category = (
-        result["standard_results"][0].get("category", "").upper()
-        if result.get("standard_results") else None
-    )
-    _writeback_personnel_split(audit_set)
+    _apply_calculation(audit_set, result)
+    db.commit()
+    db.refresh(audit_set)
+    logger.info("[AuditSet] quick_calculate done for id=%s final_total=%s", audit_set_id, result.get("final_total"))
+    return audit_set
 
-    # Update stage audit_days to match new recommended days
+
+def _stage_recommendations(audit_set: AuditSet, result: dict) -> dict:
     audit_type = (audit_set.audit_type or "initial").lower()
     stage_day_map: dict[str, float | None] = {}
     if audit_type == "initial":
@@ -1207,14 +1272,69 @@ def quick_calculate(db: Session, audit_set_id: str, data: QuickCalcSchema) -> Au
     else:
         stage_day_map = {"stage_1": result.get("final_ph1"), "stage_2": result.get("final_ph2")}
 
+    return stage_day_map
+
+
+def _apply_calculation(audit_set: AuditSet, result: dict, *, preserve_overrides: bool = False) -> None:
+    previous = _stage_recommendations(audit_set, audit_set.man_day_result or {})
+    audit_set.man_day_result = result
+    audit_set.effective_employees = int(round(result.get("eps", 0)))
+    audit_set.risk_category = (
+        result["standard_results"][0].get("category", "").upper()
+        if result.get("standard_results") else None
+    )
+    _writeback_personnel_split(audit_set)
+    stage_day_map = _stage_recommendations(audit_set, result)
     for stage in audit_set.stages:
+        if preserve_overrides and (stage.status != "pending" or (
+            stage.audit_days is not None and stage.audit_days != previous.get(stage.stage_type)
+        )):
+            continue
         new_days = stage_day_map.get(stage.stage_type)
         if new_days is not None:
             stage.audit_days = new_days
 
+
+def confirm_ea_scope(
+    db: Session, audit_set_id: str, expected_updated_at: datetime, submitted: dict, planner_id: str,
+) -> AuditSet:
+    """Commit the reviewed scope and a calculation from the same snapshot, or neither."""
+    audit_set = db.query(AuditSet).filter(AuditSet.id == audit_set_id).with_for_update().first()
+    if not audit_set:
+        raise HTTPException(404, "Application not found.")
+    if not _in_scope_review(audit_set) or audit_set.updated_at != expected_updated_at:
+        raise HTTPException(409, "The application has changed. Reload and review the scope again.")
+    derived = _scope_for(audit_set)
+    scope = {**derived, **(audit_set.required_scope or {})}
+    ea_rows = [iso for iso, row in derived.items() if row.get("type") == "ea"]
+    if not ea_rows:
+        raise HTTPException(422, "This application has no EA-classified standards.")
+    for iso in ea_rows:
+        entry = submitted.get(iso) or {}
+        raw = entry.get("codes")
+        if not isinstance(raw, list) or not raw or any(
+            not isinstance(c, str) or not re.fullmatch(r"(?:EA|IAF)?\s*(?:0?[1-9]|[12][0-9]|3[0-9])", c.strip(), re.I)
+            for c in raw
+        ):
+            raise HTTPException(422, f"Select valid EA codes for {iso} before confirming.")
+        risk = entry.get("risk")
+        if risk not in ("High", "Medium", "Low") and not (iso == "ISO 14001" and risk == "Limited"):
+            raise HTTPException(422, f"Choose the risk or complexity level for {iso}.")
+        scope[iso] = {"type": "ea", "codes": _split_ea_codes(",".join(raw)), "risk": risk}
+    audit_set.required_scope = scope
+    audit_set.ea_code = ea_code_from_required_scope(scope)
+    result = _run_calculation(audit_set)
+    if not result:
+        db.rollback()
+        raise HTTPException(422, "Audit days could not be calculated. No scope changes were saved.")
+    _apply_calculation(audit_set, result, preserve_overrides=True)
+    db.add(AuditSetStatusEvent(
+        audit_set_id=audit_set.id, from_status=audit_set.workflow_status,
+        to_status=audit_set.workflow_status, triggered_by=planner_id,
+        notes=f"EA scope confirmed: {audit_set.ea_code}; recalculated audit days: {result['final_total']}",
+    ))
     db.commit()
     db.refresh(audit_set)
-    logger.info("[AuditSet] quick_calculate done for id=%s final_total=%s", audit_set_id, result.get("final_total"))
     return audit_set
 
 
@@ -1390,13 +1510,10 @@ def derive_and_save_scope(
     if not audit_set:
         return None
 
-    scoped = derive_required_scope(
-        standards=audit_set.standards or [],
-        scope_tr=audit_set.scope_tr,
-        scope_en=audit_set.scope_en,
-        ea_code=audit_set.ea_code,
-        application_data=audit_set.application_data,
-    )
+    scoped = _initial_planning_scope(audit_set)
+    if _in_scope_review(audit_set) and audit_set.required_scope:
+        # A separate derivation request must not overwrite a reviewed classification.
+        scoped.update(audit_set.required_scope)
     audit_set.required_scope = scoped
     db.commit()
     db.refresh(audit_set)

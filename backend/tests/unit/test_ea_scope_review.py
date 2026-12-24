@@ -1,0 +1,144 @@
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from api.routes.audit_sets import router
+from audit_set import service
+from audit_set.db_models import AuditSet, AuditSetStatusEvent, Base, get_db
+from audit_set.schemas import AuditSetResponse, QuickCalcSchema
+from auth.dependencies import get_current_user
+
+
+DAG_SCOPE = (
+    "Installation and assembly of electronic security systems, technical servicing, "
+    "general cleaning services, provision of personnel for these services, and "
+    "provision of reception and information desk personnel."
+)
+
+
+@pytest.fixture
+def review():
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    with Session(engine, autoflush=False) as db:
+        app = FastAPI()
+        app.include_router(router, prefix="/audit-sets")
+        actor = SimpleNamespace(id="planner-1", role="planner")
+        app.dependency_overrides[get_db] = lambda: db
+        app.dependency_overrides[get_current_user] = lambda: actor
+        with TestClient(app) as client:
+            yield db, client, actor
+    engine.dispose()
+
+
+def make_case(db, employees=9, scope=DAG_SCOPE, standards=None):
+    case = AuditSet(
+        company_name="Example", plan_number=1000 + employees, audit_type="initial",
+        submitted_via_portal=True, workflow_status="pending_review",
+        standards=standards or ["QMS", "EMS", "OHSMS"], scope_en=scope,
+        personnel={"full_time": employees}, scope_integration_level="Medium",
+        application_data={"company_document_manifest": [{"id": "evidence"}]},
+    )
+    db.add(case)
+    db.flush()
+    service._create_auto_stages(db, case, None)
+    db.commit()
+    return case
+
+
+def payload(case):
+    rows = case.scope_suggestions
+    for iso, risk in zip(("ISO 9001", "ISO 14001", "ISO 45001"), ("High", "Low", "High")):
+        rows[iso]["risk"] = risk
+    return {"expected_updated_at": case.updated_at.isoformat(), "required_scope": rows}
+
+
+@pytest.mark.parametrize("employees", [9, 13])
+def test_dag_review_and_recalculation(review, employees):
+    db, client, _ = review
+    case = make_case(db, employees)
+    # Reproduce the existing applications: empty EA rows and provisional days.
+    service.quick_calculate(db, case.id, QuickCalcSchema())
+    initial_total = case.man_day_result["final_total"]
+    assert case.ea_code is None
+    assert all(not row["codes"] for row in case.required_scope.values())
+    proposals = AuditSetResponse.model_validate(case).scope_suggestions
+    assert set(proposals) == {"ISO 9001", "ISO 14001", "ISO 45001"}
+    assert all(row["codes"] == ["EA 28", "EA 35"] for row in proposals.values())
+    assert case.ea_code is None
+    request = payload(case)
+    url = f"/audit-sets/{case.id}/confirm-ea-scope"
+    response = client.post(url, json=request)
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved["scope_suggestions"] is None
+    assert saved["ea_code"] == "EA 28, EA 35"
+    assert saved["workflow_status"] == "pending_review"
+    assert saved["application_data"]["company_document_manifest"] == [{"id": "evidence"}]
+    result = saved["man_day_result"]
+    assert result["eps"] == employees
+    assert [s["category"] for s in result["standard_results"]] == [
+        "High Risk", "Low Complexity", "High Complexity",
+    ]
+    assert result["final_total"] != initial_total
+    assert [s["audit_days"] for s in saved["stages"]] == [result["final_ph1"], result["final_ph2"]]
+    assert client.post(url, json=request).status_code == 409
+    assert db.query(AuditSetStatusEvent).one().triggered_by == "planner-1"
+
+
+def test_invalid_or_failed_review_preserves_existing_record(review, monkeypatch):
+    db, client, actor = review
+    case = make_case(db)
+    url = f"/audit-sets/{case.id}/confirm-ea-scope"
+    request = payload(case)
+    actor.role = "auditor"
+    assert client.post(url, json=request).status_code == 403
+    actor.role = "planner"
+    request["required_scope"]["ISO 9001"]["codes"] = []
+    assert client.post(url, json=request).status_code == 422
+    request = payload(case)
+    request["required_scope"]["ISO 14001"].pop("risk")
+    assert client.post(url, json=request).status_code == 422
+    monkeypatch.setattr(service, "_run_calculation", lambda _: None)
+    assert client.post(url, json=payload(case)).status_code == 422
+    db.refresh(case)
+    assert case.ea_code is None and case.required_scope is None and case.man_day_result is None
+    assert db.query(AuditSetStatusEvent).count() == 0
+
+
+def test_mixed_standards_and_manual_days_preserved(review):
+    db, client, _ = review
+    case = make_case(db, standards=["QMS", "EMS", "OHSMS", "ISMS"])
+    case.required_scope = {"ISO 27001": {"type": "isms", "codes": ["B", "C"]}}
+    case.stages[0].audit_days = 7.5
+    db.commit()
+    response = client.post(f"/audit-sets/{case.id}/confirm-ea-scope", json=payload(case))
+    assert response.status_code == 200, response.text
+    assert response.json()["stages"][0]["audit_days"] == 7.5
+    assert response.json()["required_scope"]["ISO 27001"]["codes"] == ["B", "C"]
+    case.workflow_status = "certified"
+    db.commit()
+    assert case.scope_suggestions is None
+    assert client.post(f"/audit-sets/{case.id}/confirm-ea-scope", json=payload_for_closed(case)).status_code == 409
+
+
+def payload_for_closed(case):
+    return {"expected_updated_at": case.updated_at.isoformat(), "required_scope": case.required_scope}
+
+
+@pytest.mark.parametrize("text,codes", [
+    ("Installation of CCTV systems", ["EA 28"]),
+    ("General cleaning services and reception personnel", ["EA 35"]),
+    ("General cleaning and installation of electronic security systems", ["EA 28", "EA 35"]),
+    ("Sale of electronic security systems", []),
+    ("Undescribed activity", []),
+])
+def test_activity_suggestions_do_not_confuse_products_with_installation(text, codes):
+    result = service.derive_required_scope(["QMS"], "", text, None)
+    assert result["ISO 9001"]["codes"] == codes
+    assert service.derive_required_scope(["QMS"], "", text, "EA 17")["ISO 9001"]["codes"] == ["EA 17"]

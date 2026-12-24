@@ -22,6 +22,7 @@ from audit_set.db_models import AuditSet, AuditSetAuditReport, AuditSetSharedDoc
 from audit_set.packager import build_audit_set_zip
 from audit_set.schemas import (
     AuditSetCreateSchema,
+    ConfirmEAScope,
     AuditSetUpdatePlanningSchema,
     AuditSetResponse,
     AuditSetSummarySchema,
@@ -30,6 +31,7 @@ from audit_set.schemas import (
 )
 from audit_set.service import (
     create_audit_set,
+    confirm_ea_scope,
     get_audit_set,
     list_audit_sets,
     update_planning,
@@ -246,6 +248,16 @@ def download_zip(audit_set_id: str, db: Session = Depends(get_db), _: PlatformUs
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.post("/{audit_set_id}/confirm-ea-scope", response_model=AuditSetResponse)
+def confirm_scope(
+    audit_set_id: str,
+    payload: ConfirmEAScope,
+    db: Session = Depends(get_db),
+    planner: PlatformUser = Depends(require_planner),
+):
+    return confirm_ea_scope(db, audit_set_id, payload.expected_updated_at, payload.required_scope, planner.id)
 
 
 @router.post("/{audit_set_id}/quick-calculate", response_model=AuditSetResponse)

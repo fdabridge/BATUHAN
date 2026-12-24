@@ -369,14 +369,32 @@ function PlanOverview({
   useEffect(() => { setNacText(data.non_applicable_clauses ?? '') }, [data.non_applicable_clauses])
 
   // Scope editor state
+  const suggestions = data.scope_suggestions
+  const rs = data.required_scope && Object.keys(data.required_scope).length ? data.required_scope : suggestions
+  const canConfirmEA = ['admin', 'planner', 'planner_us'].includes(userRole)
+    && data.submitted_via_portal && ['pending_review', 'in_planning'].includes(data.workflow_status ?? '')
+    && ['draft', 'planning'].includes(data.status)
+    && Object.values(rs ?? {}).some(entry => entry.type === 'ea')
   const [scopeEditing, setScopeEditing] = useState(false)
-  const [scopeDraft, setScopeDraft] = useState<RequiredScope>(data.required_scope ?? {})
+  const [scopeDraft, setScopeDraft] = useState<RequiredScope>(rs ?? {})
+  const [scopeVersion, setScopeVersion] = useState(data.updated_at)
+  const [scopeError, setScopeError] = useState('')
+  const [reviewEA, setReviewEA] = useState(false)
   const [newCodeInput, setNewCodeInput] = useState<Record<string, string>>({})
   const [scopeSaved, setScopeSaved] = useState(false)
   // Keep draft in sync whenever server data changes (but not while the user is editing)
   useEffect(() => {
-    if (!scopeEditing) setScopeDraft(data.required_scope ?? {})
-  }, [data.required_scope])  // eslint-disable-line react-hooks/exhaustive-deps
+    if (!scopeEditing) setScopeDraft(rs ?? {})
+  }, [rs, scopeEditing])
+
+  function openScopeReview(confirmEA: boolean) {
+    setScopeDraft(confirmEA ? suggestions ?? rs ?? {} : data.required_scope ?? {})
+    setNewCodeInput({})
+    setScopeVersion(data.updated_at)
+    setReviewEA(confirmEA)
+    setScopeError('')
+    setScopeEditing(true)
+  }
 
   // Portal 78 — per-site details inline editor
   const [sitesEditing, setSitesEditing] = useState(false)
@@ -498,10 +516,17 @@ function PlanOverview({
 
   const { mutate: saveScope, isPending: savingScope } = useMutation({
     mutationFn: (draft: RequiredScope) =>
-      api.put<AuditSetResponse>(`/audit-sets/${auditSetId}/planning`, {
-        required_scope: draft,
-      }),
+      reviewEA
+        ? api.post<AuditSetResponse>(`/audit-sets/${auditSetId}/confirm-ea-scope`, {
+            required_scope: draft, expected_updated_at: scopeVersion,
+          })
+        : api.put<AuditSetResponse>(`/audit-sets/${auditSetId}/planning`, { required_scope: draft }),
+    onError: (err: unknown) => {
+      const detail = (err as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
+      setScopeError(typeof detail === 'string' ? detail : 'The scope could not be saved. Reload the case before retrying.')
+    },
     onSuccess: () => {
+      setScopeError('')
       onInvalidate()
       setScopeEditing(false)
       setScopeSaved(true)
@@ -509,7 +534,6 @@ function PlanOverview({
     },
   })
 
-  const rs = data.required_scope
   const hasCalcResult = !!data.man_day_result
 
   return (
@@ -736,18 +760,39 @@ function PlanOverview({
         {rs && Object.keys(rs).length > 0 && (
           <div className="col-span-3">
             <div className="mb-1 flex items-center justify-between">
-              <p className="font-medium uppercase tracking-wide text-gray-400" style={{ fontSize: 11 }}>Required scope (derived)</p>
-              {!scopeEditing && (
+              <p className="font-medium uppercase tracking-wide text-gray-400" style={{ fontSize: 11 }}>
+                {suggestions ? 'Required scope · awaiting EA review' : 'Required scope'}
+              </p>
+              {!scopeEditing && canConfirmEA && Object.values(data.required_scope ?? {}).some(row => row.type !== 'ea') && (
+                <button type="button" onClick={() => openScopeReview(false)}
+                  className="ml-auto mr-4 text-xs text-certiva-primary hover:underline">
+                  Edit other categories
+                </button>
+              )}
+              {!scopeEditing && (!suggestions || canConfirmEA) && (
                 <button
                   type="button"
-                  onClick={() => { setScopeDraft(data.required_scope ?? {}); setScopeEditing(true) }}
+                  onClick={() => openScopeReview(!!canConfirmEA)}
                   className="flex items-center gap-1 text-xs text-certiva-primary hover:underline"
                 >
-                  <Pencil size={11} /> Edit
+                  <Pencil size={11} /> {suggestions ? 'Review EA codes' : 'Edit'}
                 </button>
               )}
             </div>
 
+            {suggestions && (
+              <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                <p>EA suggestions only. Confirm the activities and choose the risk or complexity for each standard.</p>
+                {Array.from(new Set(Object.values(suggestions).filter(row => row.type === 'ea').flatMap(row => row.codes)))
+                  .map(code => <span key={code} className="mr-3 inline-block font-semibold">
+                    {code}{code === 'EA 28' ? ' · Construction / installation' : code === 'EA 35' ? ' · Other services' : ''}
+                  </span>)}
+                {!Object.values(suggestions).some(row => row.type === 'ea' && row.codes.length) && (
+                  <p>No matching activities found. Enter the codes manually.</p>
+                )}
+                {hasCalcResult && <p className="mt-1">Current audit days are provisional. Confirmation recalculates them.</p>}
+              </div>
+            )}
             {!scopeEditing ? (
               /* ── VIEW MODE — read-only badges ── */
               <div className="space-y-1">
@@ -765,7 +810,7 @@ function PlanOverview({
                         {code}
                       </span>
                     ))}
-                    {entry.type === 'ea' && entry.risk && (
+                    {entry.type === 'ea' && entry.risk && !suggestions && (
                       <span
                         className="rounded px-2 py-0.5 text-xs font-medium"
                         style={riskBadgeStyle(entry.risk)}
@@ -780,7 +825,7 @@ function PlanOverview({
             ) : (
               /* ── EDIT MODE — removable chips + add-code input per standard ── */
               <div className="space-y-2">
-                {Object.entries(scopeDraft).map(([std, entry]) => (
+                {Object.entries(scopeDraft).filter(([, entry]) => !canConfirmEA || (entry.type === 'ea') === reviewEA).map(([std, entry]) => (
                   <div key={std} className="flex flex-wrap items-start gap-1.5">
                     <span className="w-24 shrink-0 pt-1 text-xs font-medium text-gray-600">{std}</span>
                     <div className="flex flex-1 flex-wrap items-center gap-1">
@@ -879,7 +924,8 @@ function PlanOverview({
                         <select
                           className="h-6 rounded border border-gray-200 px-1 text-xs focus:border-certiva-primary focus:outline-none"
                           style={entry.risk ? riskBadgeStyle(entry.risk) : {}}
-                          value={entry.risk ?? 'Medium'}
+                          value={entry.risk ?? (reviewEA ? '' : 'Medium')}
+                          aria-label={`${std} risk or complexity`}
                           title="Risk/complexity per IAF MD 5:2023 — override if needed"
                           onChange={(e) =>
                             setScopeDraft((prev) => ({
@@ -888,6 +934,7 @@ function PlanOverview({
                             }))
                           }
                         >
+                          {reviewEA && <option value="" disabled>Choose risk / complexity</option>}
                           {riskOptions(std).map((opt) => (
                             <option key={opt} value={opt}>{opt}</option>
                           ))}
@@ -904,26 +951,29 @@ function PlanOverview({
                       const flushed = flushNewCodes(scopeDraft)
                       setScopeDraft(flushed)
                       setNewCodeInput({})
+                      setScopeError('')
                       saveScope(flushed)
                     }}
                     className="flex items-center gap-1 rounded-lg bg-certiva-primary px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
                   >
                     {savingScope ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
-                    Save scope
+                    {reviewEA ? 'Confirm EA codes and recalculate days' : 'Save scope'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setScopeEditing(false); setScopeDraft(data.required_scope ?? {}) }}
+                    disabled={savingScope}
+                    onClick={() => { setScopeEditing(false); setScopeError(''); setNewCodeInput({}) }}
                     className="rounded-lg border border-gray-200 px-3 py-1.5 text-xs text-gray-500 hover:bg-gray-50"
                   >
                     Cancel
                   </button>
                   {scopeSaved && (
                     <span className="flex items-center gap-1 text-xs text-green-600">
-                      <Check size={11} /> Saved
+                      <Check size={11} /> {reviewEA ? 'Scope confirmed and days recalculated' : 'Saved'}
                     </span>
                   )}
                 </div>
+                {scopeError && <p role="alert" className="mt-2 text-sm text-red-700">{scopeError}</p>}
               </div>
             )}
           </div>
@@ -1717,6 +1767,15 @@ function StageCard({
 }) {
   const [edit, setEdit] = useState<StageEdit>(() => buildStageEdit(stage))
   const [saved, setSaved] = useState(false)
+  const lastSavedDays = useRef(stage.audit_days)
+  useEffect(() => {
+    const previous = lastSavedDays.current
+    lastSavedDays.current = stage.audit_days
+    if (previous !== stage.audit_days) {
+      setEdit(current => current.audit_days === String(previous ?? '')
+        ? { ...current, audit_days: String(stage.audit_days ?? '') } : current)
+    }
+  }, [stage.audit_days])
 
   const recommended = recommendedDays(stage.stage_type, manDayResult, auditType)
   const manualAuditDays = parseAuditDaysInput(edit.audit_days)
@@ -2638,7 +2697,7 @@ export default function ClientDetailPage({ params }: { params: { id: string } })
   // Auto-calculate man-days on page load if result is missing but personnel is stored
   const autoCalcFired = useRef(false)
   useEffect(() => {
-    if (!data || data.man_day_result || autoCalcFired.current) return
+    if (!data || data.man_day_result || data.scope_suggestions || autoCalcFired.current) return
     const p = data.personnel
     const totalPersonnel = (p?.full_time || 0) + (p?.part_time || 0) + (p?.subcontractors || 0) + (p?.seasonal || 0) + (p?.unskilled || 0)
     if (totalPersonnel <= 0) return  // legacy record with no personnel — nothing to recompute

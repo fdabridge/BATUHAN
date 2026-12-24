@@ -313,6 +313,12 @@ class AuditSet(Base):
         order_by="AuditSetStage.stage_order",
     )
 
+    @property
+    def scope_suggestions(self) -> dict | None:
+        """Read-only proposals for unresolved portal applications, not saved codes."""
+        from audit_set.service import pending_scope_suggestions
+        return pending_scope_suggestions(self)
+
     def compute_cert_status(self) -> str | None:
         """Compute the current certificate status from cert_expiry_date. Does not save."""
         if not self.cert_expiry_date:

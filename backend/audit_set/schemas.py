@@ -230,6 +230,7 @@ class AuditSetResponse(BaseModel):
     surveillance_fee: Optional[float]
     currency: str = "USD"                           # "USD" | "EUR" | "TRY" — default for legacy sets
     required_scope: Optional[dict] = None            # per-standard derived scope codes
+    scope_suggestions: Optional[dict] = None         # never authoritative until confirmed
     scope_integration_level: Optional[str] = None   # "Low" | "Medium" | "High"
     personnel: Optional[dict] = None                # {full_time, part_time, subcontractors, seasonal, unskilled}
     application_data: Optional[dict] = None          # standard-specific inputs (JSON column returns dict, not model)
@@ -288,6 +289,11 @@ class AuditSetSummarySchema(BaseModel):
 class AuditSetCertUpdateSchema(BaseModel):
     cert_issued_date: date | None = None
     cert_expiry_date: date | None = None
+
+
+class ConfirmEAScope(BaseModel):
+    expected_updated_at: datetime
+    required_scope: dict[str, dict]
 
 
 class NACGenerationResponse(BaseModel):
