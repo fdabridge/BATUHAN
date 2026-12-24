@@ -250,6 +250,38 @@ def download_zip(audit_set_id: str, db: Session = Depends(get_db), _: PlatformUs
     )
 
 
+@router.post("/{audit_set_id}/suggest-ea")
+def suggest_ea(
+    audit_set_id: str,
+    db: Session = Depends(get_db),
+    _: PlatformUser = Depends(require_planner),
+):
+    from audit_set.ea_assist import suggest_codes
+    from audit_set.service import pending_scope_suggestions, preview_pending_calculation
+
+    case = get_audit_set(db, audit_set_id)
+    if not case:
+        raise HTTPException(404, "Application not found.")
+    rows = pending_scope_suggestions(case)
+    if not rows or any(r["codes"] for r in rows.values() if r["type"] == "ea"):
+        return None
+    version = case.updated_at
+    text = " ".join(s for s in (case.scope_tr, case.scope_en) if s)
+    db.rollback()  # Do not hold a database connection during the external request.
+    codes = suggest_codes(audit_set_id, text)
+    if codes is None:
+        return {"eaAssistUnavailable": True}
+    if not codes:
+        return None
+    db.refresh(case)
+    if case.updated_at != version:
+        return None
+    rows = pending_scope_suggestions(case, inferred_codes=codes)
+    if not rows:
+        return None
+    return {"scope_suggestions": rows, "provisional_man_day_result": preview_pending_calculation(case, rows)}
+
+
 @router.post("/{audit_set_id}/confirm-ea-scope", response_model=AuditSetResponse)
 def confirm_scope(
     audit_set_id: str,

@@ -370,7 +370,7 @@ function PlanOverview({
 
   // Scope editor state
   const suggestions = data.scope_suggestions
-  const rs = data.required_scope && Object.keys(data.required_scope).length ? data.required_scope : suggestions
+  const rs = suggestions ?? data.required_scope
   const canConfirmEA = ['admin', 'planner', 'planner_us'].includes(userRole)
     && data.submitted_via_portal && ['pending_review', 'in_planning'].includes(data.workflow_status ?? '')
     && ['draft', 'planning'].includes(data.status)
@@ -516,9 +516,9 @@ function PlanOverview({
 
   const { mutate: saveScope, isPending: savingScope } = useMutation({
     mutationFn: (draft: RequiredScope) =>
-      reviewEA
+      reviewEA || !scopeEditing
         ? api.post<AuditSetResponse>(`/audit-sets/${auditSetId}/confirm-ea-scope`, {
-            required_scope: draft, expected_updated_at: scopeVersion,
+            required_scope: draft, expected_updated_at: scopeEditing ? scopeVersion : data.updated_at,
           })
         : api.put<AuditSetResponse>(`/audit-sets/${auditSetId}/planning`, { required_scope: draft }),
     onError: (err: unknown) => {
@@ -775,22 +775,35 @@ function PlanOverview({
                   onClick={() => openScopeReview(!!canConfirmEA)}
                   className="flex items-center gap-1 text-xs text-certiva-primary hover:underline"
                 >
-                  <Pencil size={11} /> {suggestions ? 'Review EA codes' : 'Edit'}
+                  <Pencil size={11} /> {suggestions ? 'Adjust codes and risk' : 'Edit'}
                 </button>
               )}
             </div>
 
             {suggestions && (
               <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-                <p>EA suggestions only. Confirm the activities and choose the risk or complexity for each standard.</p>
+                <p>{data.provisional_man_day_result
+                  ? 'Suggested codes and risk levels use the US calculation rules. Confirm as shown or adjust them.'
+                  : 'The calculation needs a confirmed activity classification.'}</p>
                 {Array.from(new Set(Object.values(suggestions).filter(row => row.type === 'ea').flatMap(row => row.codes)))
                   .map(code => <span key={code} className="mr-3 inline-block font-semibold">
                     {code}{code === 'EA 28' ? ' · Construction / installation' : code === 'EA 35' ? ' · Other services' : ''}
                   </span>)}
                 {!Object.values(suggestions).some(row => row.type === 'ea' && row.codes.length) && (
-                  <p>No matching activities found. Enter the codes manually.</p>
+                  <p>{data.eaAssistPending ? 'Checking the activity description…' :
+                    data.eaAssistUnavailable ? 'AI review is unavailable. Enter the codes and risk manually or retry later.' :
+                    'No reliable match. Enter the codes and risk manually.'}</p>
                 )}
-                {hasCalcResult && <p className="mt-1">Current audit days are provisional. Confirmation recalculates them.</p>}
+                {data.provisional_man_day_result && <p className="mt-1">
+                  Estimated initial audit: {data.provisional_man_day_result.final_total} days · MD 11: {data.provisional_man_day_result.scope_integration_level ?? 'Medium'}. Saved stage days change only on confirmation.
+                </p>}
+                {!scopeEditing && canConfirmEA && data.provisional_man_day_result && (
+                  <button type="button" disabled={savingScope} onClick={() => saveScope(suggestions)}
+                    className="mt-2 rounded-lg bg-certiva-primary px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">
+                    Confirm suggestions and recalculate
+                  </button>
+                )}
+                {!scopeEditing && scopeError && <p role="alert" className="mt-2 text-red-700">{scopeError}</p>}
               </div>
             )}
             {!scopeEditing ? (
@@ -810,7 +823,7 @@ function PlanOverview({
                         {code}
                       </span>
                     ))}
-                    {entry.type === 'ea' && entry.risk && !suggestions && (
+                    {entry.type === 'ea' && entry.risk && (
                       <span
                         className="rounded px-2 py-0.5 text-xs font-medium"
                         style={riskBadgeStyle(entry.risk)}
@@ -2446,7 +2459,7 @@ function StageCard({
 
 // ── Man-day section (collapsible, correct CalculationResult shape) ────────────
 
-function ManDaySection({ result }: { result: ManDayResult | null }) {
+function ManDaySection({ result, provisional }: { result: ManDayResult | null; provisional?: boolean }) {
   const [open, setOpen] = useState(true)
 
   function phaseRow(label: string, days: number | undefined) {
@@ -2467,7 +2480,7 @@ function ManDaySection({ result }: { result: ManDayResult | null }) {
         onClick={() => setOpen((v) => !v)}
       >
         <span className="text-sm font-medium text-gray-700">
-          IAF MD 5 man-day calculation
+          IAF MD 5 man-day calculation{provisional ? ' · provisional' : ''}
           {result && (
             <span className="ml-2 text-xs font-normal text-gray-400">
               {result.total_employees} employees · EPS {result.eps}
@@ -2632,10 +2645,23 @@ export default function ClientDetailPage({ params }: { params: { id: string } })
   const [reviewingId, setReviewingId]   = useState<string | null>(null)
   const [reviewNotes, setReviewNotes]   = useState('')
 
-  const { data, isLoading, isError } = useQuery<AuditSetResponse>({
+  const { data: savedCase, isLoading, isError } = useQuery<AuditSetResponse>({
     queryKey: ['client', id],
     queryFn: () => api.get<AuditSetResponse>(`/audit-sets/${id}`).then((r) => r.data),
   })
+
+  const unresolved = !!savedCase?.scope_suggestions && Object.values(savedCase.scope_suggestions)
+    .filter(row => row.type === 'ea').every(row => !row.codes.length)
+  const assist = useQuery<Pick<AuditSetResponse, 'scope_suggestions' | 'provisional_man_day_result' | 'eaAssistUnavailable'> | null>({
+    queryKey: ['ea-assist', id, savedCase?.updated_at],
+    enabled: unresolved && ['admin', 'planner', 'planner_us'].includes(currentUser?.role ?? ''),
+    queryFn: () => api.post(`/audit-sets/${id}/suggest-ea`).then(r => r.data),
+    retry: false, staleTime: 600000, refetchOnWindowFocus: false,
+  })
+  const data = useMemo(() => savedCase && ({
+    ...savedCase, ...(unresolved ? assist.data : null), eaAssistPending: assist.isFetching,
+    eaAssistUnavailable: unresolved && (assist.isError || assist.data?.eaAssistUnavailable),
+  }), [savedCase, unresolved, assist.data, assist.isFetching, assist.isError])
 
   const { data: auditors = [], isLoading: auditorsLoading } = useQuery<AuditorSummary[]>({
     queryKey: ['auditors-active'],
@@ -3032,7 +3058,7 @@ export default function ClientDetailPage({ params }: { params: { id: string } })
             </div>
           )}
 
-          <ManDaySection result={data.man_day_result} />
+          <ManDaySection result={data.provisional_man_day_result ?? data.man_day_result} provisional={!!data.scope_suggestions} />
         </section>
       )}
 
@@ -3484,7 +3510,7 @@ export default function ClientDetailPage({ params }: { params: { id: string } })
             <PlanOverview data={data} auditSetId={id} onInvalidate={invalidate} userRole={currentUser?.role ?? ''} />
           )}
           <CertSection data={data} id={id} onInvalidate={invalidate} />
-          {!showPlanningWorkspace && <ManDaySection result={data.man_day_result} />}
+          {!showPlanningWorkspace && <ManDaySection result={data.provisional_man_day_result ?? data.man_day_result} provisional={!!data.scope_suggestions} />}
         </div>
       </details>
 

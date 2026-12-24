@@ -879,7 +879,7 @@ def _initial_planning_scope(audit_set: AuditSet) -> dict:
     return scope
 
 
-def pending_scope_suggestions(audit_set: AuditSet) -> dict | None:
+def pending_scope_suggestions(audit_set: AuditSet, *, inferred_codes: list[int] | None = None) -> dict | None:
     """Re-evaluate empty EA rows on read, including applications predating this release."""
     if not _in_scope_review(audit_set) or audit_set.ea_code:
         return None
@@ -889,10 +889,19 @@ def pending_scope_suggestions(audit_set: AuditSet) -> dict | None:
     scope = _scope_for(audit_set)
     if not any(row["type"] == "ea" for row in scope.values()):
         return None
+    from calculator.advanced import _category_for_standard
+    activity = f"{audit_set.scope_tr or ''} {audit_set.scope_en or ''}"
+    standards = {"ISO 9001": "QMS", "ISO 14001": "EMS", "ISO 45001": "OHSMS"}
     for iso, row in scope.items():
         if row["type"] == "ea":
-            # Risk is a separate decision. Do not present a fallback as verified.
-            row.pop("risk", None)
+            # Use the same US rules as the advanced calculator for all activities.
+            if not row["codes"] and inferred_codes:
+                row["codes"] = [f"EA {code}" for code in inferred_codes]
+            codes = [int(code.split()[-1]) for code in row["codes"]]
+            if not codes or iso not in standards:
+                row.pop("risk", None)
+            else:
+                row["risk"] = _category_for_standard(standards[iso], codes, activity)
         elif iso in current:
             scope[iso] = current[iso]
     return scope
@@ -917,7 +926,15 @@ def _next_plan_number(db: Session) -> int:
     return int(result) + 1
 
 
-def _run_calculation(audit_set: AuditSet) -> dict | None:
+def preview_pending_calculation(audit_set: AuditSet, scope: dict | None = None) -> dict | None:
+    """Use the same engine as confirmation without changing saved days or assignments."""
+    scope = scope or pending_scope_suggestions(audit_set)
+    if not scope or any(not row.get("risk") for row in scope.values() if row["type"] == "ea"):
+        return None
+    return _run_calculation(audit_set, scope_override=scope)
+
+
+def _run_calculation(audit_set: AuditSet, *, scope_override: dict | None = None) -> dict | None:
     """
     Bridge: map AuditSet fields → ExtractedFormData → calculate() → dict.
     Returns the full CalculationResult as a plain dict, or None on failure.
@@ -987,7 +1004,7 @@ def _run_calculation(audit_set: AuditSet) -> dict | None:
                     break
 
         # Per-standard planner classifications; keep the legacy fallback for unscoped rows.
-        scope = audit_set.required_scope or {}
+        scope = scope_override if scope_override is not None else audit_set.required_scope or {}
         classifications = [
             StandardClassification(
                 standard=iso_name,

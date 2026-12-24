@@ -67,7 +67,11 @@ def test_dag_review_and_recalculation(review, employees):
     initial_total = case.man_day_result["final_total"]
     assert case.ea_code is None
     assert all(not row["codes"] for row in case.required_scope.values())
-    proposals = AuditSetResponse.model_validate(case).scope_suggestions
+    preview = AuditSetResponse.model_validate(case)
+    proposals = preview.scope_suggestions
+    assert [r["risk"] for r in proposals.values()] == ["High", "High", "High"]
+    assert preview.provisional_man_day_result["eps"] == employees
+    assert case.man_day_result["final_total"] == initial_total
     assert set(proposals) == {"ISO 9001", "ISO 14001", "ISO 45001"}
     assert all(row["codes"] == ["EA 28", "EA 35"] for row in proposals.values())
     assert case.ea_code is None
@@ -89,6 +93,55 @@ def test_dag_review_and_recalculation(review, employees):
     assert [s["audit_days"] for s in saved["stages"]] == [result["final_ph1"], result["final_ph2"]]
     assert client.post(url, json=request).status_code == 409
     assert db.query(AuditSetStatusEvent).one().triggered_by == "planner-1"
+
+
+@pytest.mark.parametrize("employees", [9, 13])
+def test_preview_matches_confirmation_without_ai(review, employees, monkeypatch):
+    from audit_set import ea_assist
+    db, client, _ = review
+    case = make_case(db, employees)
+    monkeypatch.setattr(ea_assist, "suggest_codes", lambda *_: pytest.fail("unexpected AI call"))
+    assert client.post(f"/audit-sets/{case.id}/suggest-ea").json() is None
+    preview = AuditSetResponse.model_validate(case)
+    assert case.man_day_result is None and case.ea_code is None
+    result = client.post(f"/audit-sets/{case.id}/confirm-ea-scope", json={
+        "expected_updated_at": case.updated_at.isoformat(), "required_scope": preview.scope_suggestions,
+    }).json()
+    assert result["man_day_result"] == preview.provisional_man_day_result
+    assert result["provisional_man_day_result"] is None
+
+
+def test_ai_only_for_missing_codes_and_preserves_case(review, monkeypatch):
+    from audit_set import ea_assist
+    db, client, actor = review
+    case = make_case(db, scope="Structural design")
+    url = f"/audit-sets/{case.id}/suggest-ea"
+    monkeypatch.setattr(ea_assist, "suggest_codes", lambda *_: None)
+    assert client.post(url).json() == {"eaAssistUnavailable": True}
+    monkeypatch.setattr(ea_assist, "suggest_codes", lambda *_: [34])
+    result = client.post(url).json()
+    assert result["scope_suggestions"]["ISO 9001"]["codes"] == ["EA 34"]
+    assert result["provisional_man_day_result"]["eps"] == 9
+    assert case.ea_code is None and case.man_day_result is None
+    actor.role = "client"
+    assert client.post(url).status_code == 403
+
+
+def test_reject_unsupported_ai_evidence(monkeypatch):
+    import json
+    import httpx
+    from audit_set import ea_assist
+    settings = SimpleNamespace(anthropic_api_key="test", scope_review_model="test")
+    def response(*args, **kwargs):
+        return httpx.Response(200, request=httpx.Request("POST", args[0]), json={
+            "stop_reason": "end_turn", "content": [{"type": "text", "text": json.dumps({
+                "matches": [{"code": 28, "quote": "construction"}],
+            })}],
+        })
+    monkeypatch.setattr(ea_assist.httpx, "post", response)
+    with pytest.raises(ValueError):
+        ea_assist._classify("Structural design", settings)
+    assert ea_assist._classify("Building construction", settings) == [28]
 
 
 def test_invalid_or_failed_review_preserves_existing_record(review, monkeypatch):

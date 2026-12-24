@@ -319,6 +319,11 @@ class AuditSet(Base):
         from audit_set.service import pending_scope_suggestions
         return pending_scope_suggestions(self)
 
+    @property
+    def provisional_man_day_result(self) -> dict | None:
+        from audit_set.service import preview_pending_calculation
+        return preview_pending_calculation(self)
+
     def compute_cert_status(self) -> str | None:
         """Compute the current certificate status from cert_expiry_date. Does not save."""
         if not self.cert_expiry_date:

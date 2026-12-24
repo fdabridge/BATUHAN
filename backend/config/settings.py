@@ -4,7 +4,7 @@ All settings loaded from environment variables. Never hardcode secrets.
 """
 
 from functools import lru_cache
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     # OpenAI
     # -----------------------------------------------------------------------
     openai_api_key: str = ""
+    anthropic_api_key: str = Field(default="", repr=False)
+    scope_review_model: str = "claude-haiku-4-5-20251001"
     ai_model: str = "gpt-6-sol"
     ai_fast_model: str = "gpt-6-luna"
     ai_escalation_model: str = "gpt-6-astra"

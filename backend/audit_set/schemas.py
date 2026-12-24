@@ -231,6 +231,7 @@ class AuditSetResponse(BaseModel):
     currency: str = "USD"                           # "USD" | "EUR" | "TRY" — default for legacy sets
     required_scope: Optional[dict] = None            # per-standard derived scope codes
     scope_suggestions: Optional[dict] = None         # never authoritative until confirmed
+    provisional_man_day_result: Optional[dict] = None
     scope_integration_level: Optional[str] = None   # "Low" | "Medium" | "High"
     personnel: Optional[dict] = None                # {full_time, part_time, subcontractors, seasonal, unskilled}
     application_data: Optional[dict] = None          # standard-specific inputs (JSON column returns dict, not model)
