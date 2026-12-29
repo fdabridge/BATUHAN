@@ -25,7 +25,7 @@ import pytest
 from docx import Document
 
 from audit_set.filler import build_base_context
-from audit_set.packager import build_audit_set_zip
+from audit_set.packager import build_audit_set_zip, render_single_document
 from audit_set.resolver import resolve_document_set
 
 
@@ -396,6 +396,43 @@ def test_no_unrendered_placeholders(entries):
 # --------------------------------------------------------------------------- #
 # 5. Conditional data — fixed R9 rows stay present, out-of-scope values blank
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("key", ["ISO 22000", "ISO 22000:2018", "FSMS"])
+def test_review_scope_feeds_document_context_without_crossing_ea_and_food_fields(key):
+    case = _audit_set()
+    case.ea_code = case.ea_category = None
+    case.standards = ["QMS", "FSMS"]
+    case.required_scope = {key: {"type": "food", "codes": ["K"]}}
+    ctx = build_base_context(case, case.stages[0])
+    assert ctx["ea_code"] == "" and ctx["ea_category"] == "K"
+    assert ctx["fsms_scope_codes"] == ["k"]
+    case.standards = ["FSMS"]
+    assert build_base_context(case, case.stages[0])["ea_code"] == "K"
+
+
+def test_fr218_rendered_codes_match_saved_scope_in_zip_and_regeneration(monkeypatch):
+    from audit_set import packager
+    monkeypatch.setattr(packager, "_build_auditor_lookup", lambda _: {})
+    case = _audit_set()
+    case.standards = ["QMS", "FSMS"]
+    case.required_scope = {
+        "ISO 9001": {"type": "ea", "codes": ["EA 3", "EA 12"]},
+        "ISO 22000": {"type": "food", "codes": ["C0", "K"]},
+    }
+    _, single = render_single_document(case, None, "FR.218", "stage_1")
+    archived = _find(_zip_entries(build_audit_set_zip(case, None)), "Stage_1", "FR.218")
+    assert archived
+    for body in (single, archived):
+        doc = Document(io.BytesIO(body))
+        def checked(cell):
+            return bool(cell._tc.xpath('.//w:checkBox/w:checked[@w:val="1"]'))
+        assert {r.cells[0].text.strip() for r in doc.tables[4].rows[2:] if checked(r.cells[2])} == {"03", "12"}
+        assert not any(checked(c) for r in doc.tables[4].rows[2:] for c in r.cells[3:5])
+        selected = [r.cells[1].text.strip() for r in doc.tables[5].rows[2:] if checked(r.cells[1])]
+        assert len(selected) == 2
+        assert any("CO –" in label for label in selected)
+        assert any("K –" in label for label in selected)
+
+
 def test_fr218_conditional_standard_and_site_rows(entries):
     body = _find(entries, "Stage_1", "FR.218")
     if body is None:

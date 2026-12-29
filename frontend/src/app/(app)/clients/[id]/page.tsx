@@ -358,6 +358,13 @@ function PlanOverview({
 }) {
   const isRealtimeMode = userRole === 'planner_us'
   const [integLevel, setIntegLevel] = useState<string>(data.scope_integration_level ?? 'Medium')
+  const [calculationError, setCalculationError] = useState('')
+  useEffect(() => { setIntegLevel(data.scope_integration_level ?? 'Medium') }, [data.scope_integration_level])
+
+  function showCalculationError(err: unknown) {
+    const detail = (err as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
+    setCalculationError(typeof detail === 'string' ? detail : 'Could not confirm the change. Reload the case to check the saved audit days.')
+  }
   const [certFee, setCertFee] = useState(data.certification_fee != null ? String(data.certification_fee) : '')
   const [survFee, setSurvFee] = useState(data.surveillance_fee != null ? String(data.surveillance_fee) : '')
   const [currency, setCurrency] = useState(data.currency ?? 'USD')
@@ -408,6 +415,8 @@ function PlanOverview({
   const { mutate: saveSites, isPending: savingSites } = useMutation({
     mutationFn: () =>
       api.put(`/audit-sets/${auditSetId}/planning`, { sites: sitesDraft }),
+    onMutate: () => setCalculationError(''),
+    onError: showCalculationError,
     onSuccess: () => { onInvalidate(); setSitesEditing(false) },
   })
 
@@ -463,6 +472,11 @@ function PlanOverview({
       api.post<AuditSetResponse>(`/audit-sets/${auditSetId}/quick-calculate`, {
         scope_integration_level: level,
       }),
+    onMutate: () => setCalculationError(''),
+    onError: (err: unknown) => {
+      setIntegLevel(data.scope_integration_level ?? 'Medium')
+      showCalculationError(err)
+    },
     onSuccess: () => onInvalidate(),
   })
 
@@ -546,7 +560,7 @@ function PlanOverview({
         <p className="text-sm font-medium text-gray-700">Plan overview</p>
         <div className="flex items-center gap-3">
           {/* IAF MD 11 integration level selector — only when a calculation exists */}
-          {hasCalcResult && (
+          {hasCalcResult && !suggestions && (
             <div className="flex items-center gap-1.5">
               <span className="text-xs text-gray-400">MD 11:</span>
               {MD11_LEVELS.map((lvl) => {
@@ -577,6 +591,7 @@ function PlanOverview({
         </div>
       </div>
 
+      {calculationError && <p role="alert" className="mb-3 text-sm text-red-700">{calculationError}</p>}
       {/* Plan reference number — planner-assigned */}
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <label className="text-xs font-medium text-gray-600">Plan / Set No.</label>
@@ -2505,7 +2520,7 @@ function ManDaySection({ result, provisional }: { result: ManDayResult | null; p
         onClick={() => setOpen((v) => !v)}
       >
         <span className="text-sm font-medium text-gray-700">
-          IAF MD 5 man-day calculation{provisional ? ' · provisional' : ''}
+          Audit-day calculation{provisional ? ' · provisional' : ''}
           {result && (
             <span className="ml-2 text-xs font-normal text-gray-400">
               {result.total_employees} employees · EPS {result.eps}
@@ -2578,7 +2593,7 @@ function ManDaySection({ result, provisional }: { result: ManDayResult | null; p
 
               {result.calculation_trace && result.calculation_trace.length > 0 && (
                 <div>
-                  <p className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-400">Auditable calculation path</p>
+                  <p className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-400">Initial certification calculation</p>
                   <div className="grid gap-2 md:grid-cols-2">
                     {result.calculation_trace.map((step, index) => (
                       <div key={`${step.step}-${index}`} className="rounded-md border border-gray-100 p-3 text-xs">
@@ -2598,6 +2613,7 @@ function ManDaySection({ result, provisional }: { result: ManDayResult | null; p
                   {phaseRow('Initial — Stage 1', result.final_ph1)}
                   {phaseRow('Initial — Stage 2', result.final_ph2)}
                   {phaseRow('Surveillance (each)', result.final_surv1)}
+                  {phaseRow('Recertification — total', result.final_recert)}
                   {phaseRow('Recertification — Stage 1', result.final_recert_ph1)}
                   {phaseRow('Recertification — Stage 2', result.final_recert_ph2)}
                 </div>
@@ -2625,10 +2641,10 @@ function ManDaySection({ result, provisional }: { result: ManDayResult | null; p
                   </div>
                 )}
                 <div className="flex justify-between">
-                  <span>Reporting reduction (20%)</span><span>−{result.reporting_reduction}</span>
+                  <span>Reporting reduction</span><span>{result.reporting_reduction ? `−${result.reporting_reduction} days` : 'None'}</span>
                 </div>
                 <div className="flex justify-between font-medium text-gray-700 border-t border-gray-200 pt-1 mt-1">
-                  <span>Final total (on-site)</span><span>{result.final_total} days</span>
+                  <span>Initial certification total (on-site)</span><span>{result.final_total} days</span>
                 </div>
                 {result.fssc_reporting_surcharge != null && result.fssc_reporting_surcharge > 0 && (
                   <div className="flex justify-between rounded px-1 py-0.5" style={{ background: '#FEF3C7', color: '#92400E' }}>
@@ -2746,24 +2762,20 @@ export default function ClientDetailPage({ params }: { params: { id: string } })
   }, [])
 
   // Auto-calculate man-days on page load if result is missing but personnel is stored
-  const autoCalcFired = useRef(false)
+  const autoCalcFired = useRef<string | null>(null)
+  const [autoCalcError, setAutoCalcError] = useState<string | null>(null)
   useEffect(() => {
-    if (!data || data.man_day_result || data.scope_suggestions || autoCalcFired.current) return
+    if (!data || data.man_day_result || data.scope_suggestions || autoCalcFired.current === id) return
+    if (!['admin', 'planner', 'planner_us'].includes(currentUser?.role ?? '')) return
+    if (!['draft', 'planning'].includes(data.status)) return
     const p = data.personnel
     const totalPersonnel = (p?.full_time || 0) + (p?.part_time || 0) + (p?.subcontractors || 0) + (p?.seasonal || 0) + (p?.unskilled || 0)
     if (totalPersonnel <= 0) return  // legacy record with no personnel — nothing to recompute
-    autoCalcFired.current = true
-    api.post(`/audit-sets/${id}/quick-calculate`, {
-      personnel: {
-        full_time:      p?.full_time      || 0,
-        part_time:      p?.part_time      || 0,
-        subcontractors: p?.subcontractors || 0,
-        seasonal:       p?.seasonal       || 0,
-        unskilled:      p?.unskilled      || 0,
-      },
-      scope_integration_level: data.scope_integration_level ?? 'Medium',
-    }).then(() => queryClient.invalidateQueries({ queryKey: ['client', id] })).catch(() => {})
-  }, [data?.id, data?.man_day_result])   // eslint-disable-line react-hooks/exhaustive-deps
+    autoCalcFired.current = id
+    api.post(`/audit-sets/${id}/quick-calculate`, {})
+      .then(() => queryClient.invalidateQueries({ queryKey: ['client', id] }))
+      .catch(() => setAutoCalcError(id))
+  }, [currentUser?.role, data, id, queryClient])
 
   // NC Management — load stage-specific decisions (Portal 103 / 118)
   const loadNCDecisions = useCallback(() => {
@@ -3083,7 +3095,10 @@ export default function ClientDetailPage({ params }: { params: { id: string } })
             </div>
           )}
 
-          <ManDaySection result={data.provisional_man_day_result ?? data.man_day_result} provisional={!!data.scope_suggestions} />
+          {autoCalcError === id && !data.man_day_result && !data.scope_suggestions && (
+            <p role="alert" className="text-sm text-red-700">Audit days could not be calculated. Check the required scope and personnel, then reload this case.</p>
+          )}
+          <ManDaySection result={data.scope_suggestions ? data.provisional_man_day_result ?? null : data.man_day_result} provisional={!!data.scope_suggestions} />
         </section>
       )}
 
@@ -3535,7 +3550,7 @@ export default function ClientDetailPage({ params }: { params: { id: string } })
             <PlanOverview data={data} auditSetId={id} onInvalidate={invalidate} userRole={currentUser?.role ?? ''} />
           )}
           <CertSection data={data} id={id} onInvalidate={invalidate} />
-          {!showPlanningWorkspace && <ManDaySection result={data.provisional_man_day_result ?? data.man_day_result} provisional={!!data.scope_suggestions} />}
+          {!showPlanningWorkspace && <ManDaySection result={data.scope_suggestions ? data.provisional_man_day_result ?? null : data.man_day_result} provisional={!!data.scope_suggestions} />}
         </div>
       </details>
 

@@ -486,31 +486,31 @@ def calculate(data: ExtractedFormData) -> CalculationResult:
         ph1_ratio = 1 / 3
 
     final_ph1 = _round_audit(final_total * ph1_ratio)
-    final_ph2 = _round_audit(final_total * (1 - ph1_ratio))
+    final_ph2 = final_total - final_ph1
 
-    # Surveillance: weighted average of per-standard surv, scaled by deduction ratio
-    deduction_ratio = final_total / combined_base if combined_base > 0 else 1.0
-    raw_surv = sum((r.base_surv + r.site_addition / 2) * (r.base_init + r.site_addition) / total_weight
-                   for r in standard_results) if total_weight > 0 else 1.0
+    # Weights describe a phase's share, not the duration of an integrated
+    # audit. Add each standard's days, then apply the existing reductions
+    # once. Initial-certification rounding must not scale an integrated visit.
+    # Retain the existing single-standard treatment and site allowance.
+    adjusted_base = raw_total if multi_standard else final_total
+    deduction_ratio = adjusted_base / combined_base if combined_base > 0 else 1.0
+    raw_surv = sum(r.base_surv + r.site_addition / 2 for r in standard_results)
+    raw_recert = sum(r.base_recert + r.site_addition / 2 for r in standard_results)
     final_surv = max(_round_audit(raw_surv * deduction_ratio), 1.0)
-
-    # Recertification: weighted average, scaled
-    raw_recert = sum((r.base_recert + r.site_addition / 2) * (r.base_init + r.site_addition) / total_weight
-                     for r in standard_results) if total_weight > 0 else 1.0
     final_recert = max(_round_audit(raw_recert * deduction_ratio), 1.0)
 
     # Recert phase split — weighted ratio of r_ph1/r_ph2
-    if total_weight > 0:
+    if raw_recert > 0:
         recert_ph1_ratio = sum(
             (r.base_recert_ph1 / r.base_recert if r.base_recert > 0 else 1/3)
-            * (r.base_init + r.site_addition)
+            * (r.base_recert + r.site_addition / 2)
             for r in standard_results
-        ) / total_weight
+        ) / raw_recert
     else:
         recert_ph1_ratio = 1 / 3
 
     final_recert_ph1 = _round_audit(final_recert * recert_ph1_ratio)
-    final_recert_ph2 = _round_audit(final_recert * (1 - recert_ph1_ratio))
+    final_recert_ph2 = final_recert - final_recert_ph1
 
     eps_display = _eps_standard(data, data.standards[0]) if data.standards else 0.0
 

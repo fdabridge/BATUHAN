@@ -17,7 +17,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from audit_set.db_models import AuditSet, AuditSetSharedDocument, AuditSetStage, AuditSetStatusEvent
 from audit_set.audit_types import is_surveillance_like_audit_type
-from audit_set.scope_fields import ea_code_from_required_scope
+from audit_set.scope_fields import ea_code_from_required_scope, planning_scope, planning_standard
+from calculator.scope_rules import category_for_standard, infer_ea_codes, infer_food_categories
 from calculator.tables import ISO22000_CATEGORY_TIME
 from audit_set.schemas import (
     AuditSetCertUpdateSchema,
@@ -99,35 +100,7 @@ COUNTRY_LANGUAGE: dict[str, str] = {
 }
 
 # ── Scope-derivation keyword maps ──────────────────────────────────────────
-_FOOD_CHAIN_KW: dict[str, tuple[str, ...]] = {
-    "AI":   ("animal farming", "livestock farming", "cattle farm", "poultry farm", "egg farm", "dairy farm"),
-    "AII":  ("fish farming", "farming of fish", "aquaculture", "seafood farming", "farming of seafood"),
-    "BI":   ("plant handling", "harvesting fruit", "harvesting vegetable", "crop handling"),
-    "BII":  ("grain handling", "pulse handling", "grain storage", "pulse storage"),
-    "CI":   ("meat processing", "meat product", "poultry processing", "fish processing", "seafood processing",
-             "dairy processing", "milk processing", "yogurt production", "cheese production", "ice cream production",
-             "egg processing", "döner", "doner", "kebap", "kebab", "et işleme", "et ürünü"),
-    "CII":  ("fresh juice", "cut vegetable", "fresh produce", "perishable plant", "fresh fruit"),
-    "CIII": ("ready meal", "sandwich", "mixed perishable", "prepared food", "ready-to-eat",
-             "hazır yemek", "hazır gıda", "hazır tüketim", "tüketime hazır"),
-    "CIV":  ("confection", "chocolate", "candy", "biscuit", "cookie", "snack", "chip", "cracker",
-             "canned", "ambient", "dried", "cereal", "flour", "rice", "pasta", "edible oil",
-             "sauce", "condiment", "frozen", "beverage", "juice in carton", "soft drink", "bottled water",
-             "coffee", "tea", "cake", "tortilla", "bread", "bakery", "pastry", "wrap", "gluten",
-             "noodle", "wafer"),
-    "D":    ("animal feed", "pet food", "feedstuff"),
-    "E":    ("catering", "restaurant", "canteen", "food service", "hospitality kitchen",
-             "yemek hizmeti", "restoran", "kantin"),
-    "FI":   ("food retail", "food wholesale", "supermarket", "grocer"),
-    "FII":  ("food broker", "food distribution", "food trader"),
-    "G":    ("food storage", "cold chain", "food logistics", "food warehousing"),
-    "H":    ("food service support", "food transport service", "transport support"),
-    "I":    ("food packaging", "packaging material", "food contact material"),
-    "J":    ("food equipment", "processing equipment", "vending machine manufacture"),
-    "K":    ("food chemical", "food additive", "ingredient manufacture", "food enzyme", "vitamin"),
-    "BIII": ("plant pre-process", "cleaning of plant", "sorting plant", "packing whole plant"),
-    "C0":   ("slaughter", "slaughterhouse", "abattoir", "animal primary", "kesimhane", "hayvan kesimi"),
-}
+
 
 _MEDICAL_TA_KW: dict[str, tuple[str, ...]] = {
     "A1.1": (
@@ -302,360 +275,14 @@ def _derive_energy_complexity(application_data: dict | None, haystack: str) -> s
         return "Medium"
     return "Low"
 
-# Scope text → EA code keyword map (IAF EA 1–39, per TÜRKAK R40.01 / IAF MD 1)
-# Keys are the official IAF EA code numbers. Keyword sets derived from NACE Rev.2 sub-sectors.
-_SCOPE_TO_EA_KW: dict[str, tuple[str, ...]] = {
-    # EA 1  – Agriculture, forestry and fishing (NACE 01, 02, 03)
-    "EA 1":  ("agriculture", "farming", "horticulture", "fishery", "aquaculture",
-              "forestry", "livestock", "poultry", "crop", "harvest", "animal husbandry"),
-
-    # EA 2  – Mining and quarrying (NACE 05–09)
-    "EA 2":  ("mining", "quarrying", "coal mining", "oil extraction", "gas extraction",
-              "mineral extraction", "stone quarry", "gravel extraction", "sand extraction"),
-
-    # EA 3  – Food products, beverages and tobacco (NACE 10, 11, 12)
-    "EA 3":  ("food", "beverage", "tobacco", "bakery", "confectionery", "dairy", "meat processing",
-              "cake", "tortilla", "snack", "sandwich", "pastry", "bread", "milling", "brewing",
-              "gluten", "biscuit", "cookie", "cracker", "noodle", "pasta production",
-              "fruit", "nut", "dried fruit", "nuts", "vegetable", "spice", "herb", "grain",
-              "cereal", "flour", "sugar", "chocolate", "candy", "jam", "sauce", "condiment",
-              "olive", "oil production", "bottling", "canning", "packaging food", "food production",
-              "food processing", "food manufacturing", "food storage", "halal", "organic food"),
-
-    # EA 4  – Textiles and textile products (NACE 13, 14)
-    "EA 4":  ("textile", "clothing", "apparel", "garment", "fabric", "weaving", "knitting",
-              "yarn", "thread", "embroidery", "fashion", "tailor", "sewing"),
-
-    # EA 5  – Leather and leather products (NACE 15)
-    "EA 5":  ("leather", "tanning", "hide processing", "skin processing",
-              "leather goods", "leatherwork", "footwear"),
-
-    # EA 6  – Wood and wood products (NACE 16)
-    "EA 6":  ("wood", "timber", "sawmill", "lumber", "furniture", "carpentry", "joinery",
-              "plywood", "particleboard", "woodworking"),
-
-    # EA 7  – Pulp, paper and paper products (NACE 17)
-    "EA 7":  ("paper", "pulp", "paperboard", "cardboard", "packaging material",
-              "paper manufacturing", "cellulose", "tissue paper", "stationery"),
-
-    # EA 8  – Publishing companies (NACE 58.1, 59.2)
-    "EA 8":  ("publishing", "book publishing", "journal publishing", "sound recording",
-              "music publishing"),
-
-    # EA 9  – Printing companies (NACE 18)
-    "EA 9":  ("printing", "print shop", "offset printing", "digital printing",
-              "flexography", "gravure", "screen printing", "print production"),
-
-    # EA 10 – Manufacture of coke and refined petroleum products (NACE 19)
-    "EA 10": ("coke production", "coke manufacture", "petroleum refinery", "oil refinery",
-              "refining", "fuel production", "refined petroleum"),
-
-    # EA 11 – Nuclear fuel (NACE 24.46)
-    "EA 11": ("nuclear", "nuclear fuel", "uranium", "radioactive", "atomic energy"),
-
-    # EA 12 – Chemicals, chemical products and fibres (NACE 20)
-    "EA 12": ("chemical", "petrochemical", "fertilizer", "pesticide", "dye", "pigment",
-              "adhesive", "paint", "coating", "varnish", "ink", "detergent",
-              "industrial chemical", "synthetic fibre", "resin", "cosmetic"),
-
-    # EA 13 – Pharmaceuticals (NACE 21)
-    "EA 13": ("pharmaceutical", "medicine", "drug manufacturing", "medication",
-              "biopharmaceutical", "vaccine", "active pharmaceutical", "api"),
-
-    # EA 14 – Rubber and plastic products (NACE 22)
-    "EA 14": ("rubber", "plastic", "polymer", "composite", "silicone", "elastomer",
-              "plastic moulding", "injection moulding", "rubber product"),
-
-    # EA 15 – Non-metallic mineral products (NACE 23, excl. 23.5/23.6)
-    "EA 15": ("glass", "ceramic", "stone", "mineral product", "tile", "brick",
-              "refractory", "abrasive", "porcelain", "fireclay", "insulation material"),
-
-    # EA 16 – Concrete, cement, lime, plaster (NACE 23.5, 23.6)
-    "EA 16": ("concrete", "cement", "lime", "plaster", "mortar", "readymix", "ready-mix",
-              "precast", "aggregate", "asphalt"),
-
-    # EA 17 – Basic metals and fabricated metal products (NACE 24 excl. 24.46, 25 excl. 25.4, 33.11)
-    "EA 17": ("metal", "steel", "aluminium", "aluminum", "copper", "iron", "zinc",
-              "foundry", "forging", "casting", "metallurgy", "welding", "sheet metal",
-              "metal fabrication", "structural steel", "metal product", "wire drawing",
-              "pipe fitting"),
-
-    # EA 18 – Machinery and equipment (NACE 25.4, 28, 30.4, 33.12, 33.2)
-    "EA 18": ("machinery", "equipment manufacturing", "pump", "compressor", "valve",
-              "industrial equipment", "machine tool", "lifting equipment",
-              "agricultural machinery", "food processing machinery", "mechanical engineering"),
-
-    # EA 19 – Electrical and optical equipment (NACE 26, 27, 33.13, 33.14, 95.1)
-    "EA 19": ("electrical", "electronics", "semiconductor", "circuit board", "pcb",
-              "electronic component", "optical equipment", "lighting", "motor",
-              "transformer", "switchgear", "instrumentation", "measurement equipment",
-              "optical instrument"),
-
-    # EA 20 – Shipbuilding (NACE 30.1, 33.15)
-    "EA 20": ("shipbuilding", "ship repair", "marine vessel", "yacht", "boat building",
-              "naval", "offshore platform", "marine engineering"),
-
-    # EA 21 – Aerospace (NACE 30.3, 33.16)
-    "EA 21": ("aerospace", "aircraft", "aviation", "spacecraft", "satellite",
-              "helicopter", "aeronautical"),
-
-    # EA 22 – Other transport equipment (NACE 29, 30.2, 30.9, 33.17)
-    "EA 22": ("automotive", "vehicle", "car", "truck", "bus", "motorcycle",
-              "auto component", "rail vehicle", "locomotive", "tram",
-              "transport equipment manufacturing"),
-
-    # EA 23 – Manufacturing not elsewhere classified (NACE 31, 32, 33.19)
-    "EA 23": ("furniture manufacturing", "jewellery", "musical instrument", "toy",
-              "sport equipment", "sign making", "miscellaneous manufacturing"),
-
-    # EA 24 – Recycling (NACE 38.3)
-    "EA 24": ("recycling", "scrap", "secondary raw material", "material recovery",
-              "waste recycling", "metal recycling", "paper recycling"),
-
-    # EA 25 – Electricity supply (NACE 35.1)
-    "EA 25": ("electricity generation", "power plant", "power generation", "solar power",
-              "wind power", "hydroelectric", "electricity supply", "grid operator"),
-
-    # EA 26 – Gas supply (NACE 35.2)
-    "EA 26": ("gas supply", "gas distribution", "natural gas", "lpg", "gas network"),
-
-    # EA 27 – Water supply (NACE 35.3, 36)
-    "EA 27": ("water supply", "water treatment", "water distribution", "drinking water",
-              "water utility", "irrigation"),
-
-    # EA 28 – Construction (NACE 41, 42, 43)
-    "EA 28": ("construction", "building", "civil engineering", "infrastructure",
-              "contractor", "installation services", "demolition", "real estate development",
-              "building contractor", "road construction", "bridge construction", "earthworks"),
-
-    # EA 29 – Wholesale and retail trade (NACE 45, 46, 47, 95.2)
-    "EA 29": ("wholesale", "retail", "trade", "distribution", "import", "export",
-              "commerce", "sales", "marketing", "medical devices", "medical supplies",
-              "medical equipment", "spare parts", "dealership", "reseller", "supplier",
-              "procurement", "motor vehicle trade", "consumer goods", "merchandise"),
-
-    # EA 30 – Hotels and restaurants (NACE 55, 56)
-    "EA 30": ("hotel", "restaurant", "catering", "hospitality", "tourism",
-              "accommodation", "food service", "canteen", "cafeteria", "resort"),
-
-    # EA 31 – Transport, storage and communication (NACE 49, 50, 51, 52, 53, 61)
-    "EA 31": ("transport", "logistics", "freight", "courier", "shipping", "warehousing",
-              "supply chain", "postal", "air transport", "road transport", "rail transport",
-              "sea transport", "telecommunication", "telecom", "internet service provider", "isp"),
-
-    # EA 32 – Financial intermediation; real estate; renting (NACE 64, 65, 66, 68, 77)
-    "EA 32": ("financial", "banking", "insurance", "investment", "fintech",
-              "asset management", "real estate", "property", "leasing", "renting equipment"),
-
-    # EA 33 – Information technology (NACE 58.2, 62, 63.1)
-    "EA 33": ("information technology", "it services", "data centre", "cloud",
-              "managed services", "software development", "software house", "it consulting",
-              "technology consulting", "saas", "data processing", "web development",
-              "cybersecurity"),
-
-    # EA 34 – Engineering services (NACE 71, 72, 74 excl. 74.2/74.3)
-    "EA 34": ("engineering services", "technical consulting", "testing laboratory",
-              "inspection services", "research and development", "r&d", "technical services",
-              "design engineering", "architectural", "surveying", "scientific research"),
-
-    # EA 35 – Other services (NACE 69, 70, 73, 74.2, 74.3, 78, 80, 81, 82)
-    "EA 35": ("management consulting", "business services", "legal services", "advisory",
-              "accounting", "audit firm", "market research", "advertising agency",
-              "photography", "translation", "staffing", "security services",
-              "facility management", "cleaning company", "office support"),
-
-    # EA 36 – Public administration (NACE 84)
-    "EA 36": ("public administration", "government services", "government agency",
-              "ministry", "public authority", "state institution"),
-
-    # EA 37 – Education (NACE 85)
-    "EA 37": ("education", "training", "school", "university", "academy", "e-learning",
-              "vocational training", "language school", "tutoring"),
-
-    # EA 38 – Health and social work (NACE 75, 86, 87, 88)
-    "EA 38": ("healthcare", "hospital", "clinic", "medical services", "diagnostic laboratory",
-              "diagnostic", "acupuncture", "physiotherapy", "therapy", "chiropractic",
-              "optometry", "pharmacy", "health centre", "health center", "medical centre",
-              "medical center", "health services", "patient care", "outpatient",
-              "veterinary", "social work", "nursing home", "rehabilitation", "dental"),
-
-    # EA 39 – Other social services (NACE 37, 38.1/38.2, 39, 59–60, 63.9, 79, 90–96)
-    "EA 39": ("waste collection", "sewage", "remediation", "film production",
-              "media production", "broadcasting", "radio", "television",
-              "libraries", "museums", "sports", "recreation", "fitness",
-              "membership organisation", "beauty", "laundry", "personal services",
-              "travel agency", "cultural activities", "entertainment"),
-}
-
-# Keywords for ISO 9001 HIGH risk per IAF MD 5:2023 Table QMS 2.
-# Used as fallback when no EA code is set.
-_RISK_HIGH_KW: tuple[str, ...] = (
-    "food", "pharmaceutical", "medical", "aerospace", "nuclear", "defence",
-    "chemical", "petrochemical", "construction", "mining", "oil", "gas",
-    "cake", "tortilla", "snack", "sandwich", "dairy", "meat", "bakery",
-    "implant", "surgical", "explosive", "shipbuilding",
-)
-# Keywords for ISO 9001 LOW risk per IAF MD 5:2023 Table QMS 2.
-_RISK_LOW_KW: tuple[str, ...] = (
-    "software development", "it consulting", "consultancy", "training",
-    "education", "media", "publishing", "financial services", "insurance",
-    # Textile/clothing = LOW for ISO 9001 per Table QMS 2
-    "textile", "textil", "fabric", "garment", "clothing", "apparel", "fashion",
-    "yarn", "weaving", "knitting", "spinning",
-    # Hotels/Restaurants = LOW for ISO 9001
-    "hotel", "restaurant", "hospitality",
-)
-
-# ── Per-standard EA-code → risk/complexity tables ─────────────────────────────
-# Based on IAF MD 5:2023 Tables QMS 2, EMS 2, and OH&SMS 2.
-# Key: integer EA code. Value: category string used by the calculator engine.
-# Missing key → "Medium" (safe default per IAF guidance).
-
-# ISO 9001 — Risk category (Table QMS 2)
-_QMS_EA_RISK: dict[int, str] = {
-    # HIGH risk sectors
-    1:  "High",   # Agriculture, Forestry, Fishing (food chain primary production)
-    3:  "High",   # Food products, Beverages, Tobacco
-    10: "High",   # Shipbuilding
-    11: "High",   # Aerospace
-    12: "High",   # Chemical products
-    13: "High",   # Pharmaceutical
-    14: "High",   # Rubber and Plastics (medical/automotive grade)
-    16: "High",   # Concrete, cement (complex construction materials)
-    18: "High",   # Medical devices
-    28: "High",   # Complex construction (bridges, hospitals) — medium for simple builds
-    # LOW risk sectors (explicitly listed in Table QMS 2)
-    4:  "Low",    # Textile and Leather Products
-    5:  "Low",    # Wood and Wood Products (simple/furniture)
-    22: "Low",    # Wholesale and Retail trade
-    23: "Low",    # Hotels and Restaurants
-    29: "Low",    # Computer and related activities / IT services
-    31: "Low",    # Education
-    32: "Low",    # Health and social work (admin/management; clinical = High)
-    33: "Low",    # Other social services
-    35: "Low",    # Financial intermediation
-    36: "Low",    # Insurance
-    37: "Low",    # Postal services
-    39: "Low",    # Other social / personal services
-    # Medium (not listed — fall through to default)
-    # EA 6 Metals, EA 7 Fabricated metals, EA 8 Machinery, EA 9 Electrical, etc.
-}
-
-# ISO 14001 — Complexity category (Table EMS 2)
-# Note: ISO 14001 uses 4 levels: High / Medium / Low / Limited
-_EMS_EA_RISK: dict[int, str] = {
-    # HIGH environmental complexity
-    2:  "High",   # Mining and Quarrying
-    6:  "High",   # Basic Metals (iron, steel, aluminium production)
-    7:  "High",   # Fabricated Metal Products (surface treatment, plating)
-    8:  "High",   # Machinery and Equipment (heavy manufacturing)
-    9:  "High",   # Electrical and Optical Equipment (soldering, chemicals)
-    10: "High",   # Shipbuilding
-    11: "High",   # Aerospace
-    12: "High",   # Chemical products
-    13: "High",   # Pharmaceutical (active substances, solvents)
-    17: "High",   # Electricity supply / generation
-    20: "High",   # Waste water treatment
-    21: "High",   # Waste collection and recycling
-    # MEDIUM — manufacturing with moderate environmental impact
-    1:  "Medium", # Agriculture, Forestry, Fishing
-    3:  "Medium", # Food products, Beverages, Tobacco
-    4:  "Medium", # Textile and Leather Products (EXCEPT tanning — see keyword override)
-    5:  "Medium", # Wood and Wood Products
-    14: "Medium", # Rubber and Plastics
-    15: "Medium", # Non-metallic mineral products (ceramics, glass)
-    16: "Medium", # Concrete, cement, lime
-    18: "Medium", # Medical devices
-    19: "Medium", # Other transport
-    22: "Medium", # Wholesale and Retail trade (large distribution centres)
-    24: "Medium", # Construction
-    28: "Medium", # Construction (complex civil)
-    # LOW — service-dominant sectors
-    23: "Low",    # Hotels and Restaurants
-    29: "Low",    # Computer and related activities
-    30: "Low",    # Research and development
-    31: "Low",    # Education
-    32: "Low",    # Health and social work (clinics, hospitals)
-    33: "Low",    # Other social services
-    38: "Low",    # Other social / personal services
-    # LIMITED — administrative/holding organisations
-    35: "Limited", # Financial intermediation
-    36: "Limited", # Insurance
-    37: "Limited", # Postal services
-    39: "Limited", # Other social services (admin only)
-    40: "Limited", # Public administration
-}
-
-# ISO 45001 — Risk category (Table OH&SMS 2)
-_OHSMS_EA_RISK: dict[int, str] = {
-    # HIGH OHS risk sectors
-    1:  "High",   # Agriculture, Forestry (chainsaw, tractor, pesticide exposure)
-    2:  "High",   # Mining and Quarrying
-    10: "High",   # Shipbuilding
-    11: "High",   # Aerospace (high-risk assembly)
-    12: "High",   # Chemical products
-    13: "High",   # Pharmaceutical
-    17: "High",   # Electricity supply (electrocution risk)
-    20: "High",   # Waste water / sewage treatment
-    21: "High",   # Waste collection / recycling
-    28: "High",   # Complex construction
-    # MEDIUM — manufacturing with moderate OHS risk
-    3:  "Medium", # Food products, Beverages, Tobacco
-    4:  "Medium", # Textile and Leather Products (EXCEPT dyeing/tanning — see keyword override)
-    5:  "Medium", # Wood and Wood Products
-    6:  "Medium", # Basic Metals
-    7:  "Medium", # Fabricated Metal Products
-    8:  "Medium", # Machinery and Equipment
-    9:  "Medium", # Electrical and Optical Equipment
-    14: "Medium", # Rubber and Plastics
-    15: "Medium", # Non-metallic mineral products
-    16: "Medium", # Concrete, cement
-    18: "Medium", # Medical devices
-    19: "Medium", # Other transport and logistics
-    22: "Medium", # Wholesale and Retail (warehouse operations)
-    24: "Medium", # Construction (simple builds)
-    32: "Medium", # Health and social work (needle/pathogen exposure)
-    # LOW — office/service dominant
-    23: "Low",    # Hotels and Restaurants
-    29: "Low",    # Computer and related activities
-    30: "Low",    # Research and development
-    31: "Low",    # Education
-    33: "Low",    # Other social services
-    35: "Low",    # Financial intermediation
-    36: "Low",    # Insurance
-    37: "Low",    # Postal services
-    39: "Low",    # Other social / personal services
-    40: "Low",    # Public administration
-}
-
-# Keyword overrides for sub-sector High risk WITHIN a normally-Medium EA code.
-# These override the EA-code table result for specific processes.
-# Keys: standard norm strings.  Values: list of (keywords, override_risk) tuples.
-_EA_SUBSECTOR_HIGH_KW: dict[str, list[tuple[tuple[str, ...], str]]] = {
-    "14001": [
-        # Tanning of leather/textiles = High for EMS (Table EMS 2 footnote)
-        (("tanning", "tannery", "tabakhane", "deri işleme"), "High"),
-    ],
-    "45001": [
-        # Dyeing of textiles = High for OH&SMS (Table OH&SMS 2 footnote)
-        (("dyeing", "boyama", "dye house"), "High"),
-        # Tanning = High for OH&SMS too
-        (("tanning", "tannery", "tabakhane", "deri işleme"), "High"),
-    ],
-}
+_RISK_STANDARDS = {"9001": "QMS", "14001": "EMS", "45001": "OHSMS"}
 
 
-def _first_ea_code_from_scope(required_scope: dict | None) -> str | None:
-    """Return the first EA-typed code present in a derived required_scope dict,
-    so we can auto-populate `audit_set.ea_code` when the user hasn't set one."""
-    for entry in (required_scope or {}).values():
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("type") != "ea":
-            continue
-        codes = entry.get("codes") or []
-        if codes:
-            return codes[0]
+def _scope_risk(iso: str, codes: list[str], activity: str) -> str | None:
+    standard = next((name for number, name in _RISK_STANDARDS.items() if number in iso), None)
+    numbers = [int(c.split()[-1]) for c in codes if re.fullmatch(r"EA [0-9]{1,2}", c)]
+    if standard and numbers:
+        return category_for_standard(standard, numbers, activity)
     return None
 
 
@@ -697,7 +324,7 @@ def _auto_populate_ea_fields(audit_set: AuditSet) -> None:
             logger.warning("[AuditSet] auto-derive in _auto_populate_ea_fields failed: %s", exc)
             return
     if not audit_set.ea_code:
-        inferred = _first_ea_code_from_scope(audit_set.required_scope)
+        inferred = ea_code_from_required_scope(audit_set.required_scope)
         if inferred:
             audit_set.ea_code = inferred
     derived_category, derived_technical_area = _derived_category_displays(audit_set.required_scope)
@@ -705,36 +332,6 @@ def _auto_populate_ea_fields(audit_set: AuditSet) -> None:
         audit_set.ea_category = derived_category
     if not audit_set.ea_technical_area and derived_technical_area:
         audit_set.ea_technical_area = derived_technical_area
-
-
-def _service_ea_candidates(text: str) -> list[str]:
-    """Match work performed, not a product mention or a company name."""
-    candidates = []
-    if re.search(
-        r"\b(?:install(?:ation|ing|s)?|montaj)\b.{0,55}\b(?:electronic security|security systems?|"
-        r"alarm systems?|cctv|access control|elektronik güvenlik|alarm sistem)", text
-    ) or re.search(
-        r"\b(?:electronic security|security systems?|alarm systems?|cctv|access control|"
-        r"elektronik güvenlik|alarm sistem\w*)\b.{0,35}\b(?:installation|montaj\w*|kurulum\w*)\b", text
-    ):
-        candidates.append("EA 28")
-    if re.search(
-        r"\b(?:general cleaning|building cleaning|cleaning services?|reception (?:and information desk )?"
-        r"(?:staff|personnel|services?)|provision of personnel|staffing services?|"
-        r"genel temizlik|temizlik hizmet\w*|personel temini|danışma hizmet\w*)\b", text
-    ):
-        candidates.append("EA 35")
-    return candidates
-
-
-# In "production and sales of industrial, food, feed and pharmaceutical
-# chemicals" the list qualifies one product. It is not evidence that this
-# manufacturer also makes food, makes medicines or trades third-party goods.
-_CHEMICAL_PRODUCTION = re.compile(
-    r"\b(?:production|manufactur(?:e|ing))\s+(?:(?:and|&)\s+sales?\s+)?of\s+"
-    r"(?P<uses>(?:(?:industrial|food|feed|pharmaceutical|food-grade|feed-grade)"
-    r"(?:\s*[,/&]\s*|\s+)(?:and\s+)?){1,8})(?:bio)?chemicals?\b"
-)
 
 
 def _food_code(raw: str) -> str:
@@ -756,24 +353,17 @@ def derive_required_scope(
       {"ISO 22000": {"type": "food", "codes": ["CI", "CIV"]}, ...}
     """
     haystack = " ".join(f"{scope_tr or ''} {scope_en or ''}".lower().split())
-    chemical_matches = list(_CHEMICAL_PRODUCTION.finditer(haystack))
-    food_chemicals = any(re.search(r"\b(?:food|feed)\b", m["uses"]) for m in chemical_matches)
-    ea_text = _CHEMICAL_PRODUCTION.sub("chemical production", haystack) if food_chemicals else haystack
+    ea_codes = _split_ea_codes(ea_code) if ea_code else None
     app_data = application_data or {}
     result: dict = {}
 
     for abbr in (standards or []):
-        iso = _CODE_TO_ISO.get(abbr, abbr)
+        iso = planning_standard(_CODE_TO_ISO.get(abbr, abbr))
         norm = iso.lower().replace("iso ", "").replace(" ", "")
 
         if "22000" in norm or "fssc" in norm:
             explicit = _as_list(app_data.get("fsms_food_chain_categories"))
-            codes = explicit or [
-                c for c, kws in _FOOD_CHAIN_KW.items()
-                if any(kw in haystack for kw in kws)
-            ]
-            if not explicit and food_chemicals:
-                codes.append("K")
+            codes = explicit or infer_food_categories(haystack)
             result[iso] = {"type": "food", "codes": _unique_preserve([_food_code(c) for c in codes])}
 
         elif "13485" in norm:
@@ -808,65 +398,12 @@ def derive_required_scope(
             }
 
         elif any(n in norm for n in ("9001", "14001", "45001")):
-            # Use stored ea_code if available, otherwise infer from scope text
-            if ea_code:
-                codes = _split_ea_codes(ea_code)
-            else:
-                codes = _unique_preserve([
-                    ea for ea, kws in _SCOPE_TO_EA_KW.items()
-                    if any(kw in ea_text for kw in kws)
-                ] + _service_ea_candidates(haystack))
-
-            # ── Select the correct per-standard EA risk table ──────────────────
-            if "9001" in norm:
-                ea_table = _QMS_EA_RISK
-            elif "14001" in norm:
-                ea_table = _EMS_EA_RISK
-            elif "45001" in norm:
-                ea_table = _OHSMS_EA_RISK
-            else:
-                ea_table = {}   # ISO 27001 — no EA-table; fall through to keywords
-
-            risk = "Medium"  # IAF-recommended default when sector is unclassified
-
-            # Step 1: EA-code lookup (most reliable — planner-set code)
-            if codes and ea_table:
-                try:
-                    ea_int = int(codes[0].strip().upper().replace("EA", "").replace(" ", ""))
-                    risk = ea_table.get(ea_int, "Medium")
-                except (ValueError, AttributeError):
-                    pass  # malformed ea_code — fall through
-
-            # Step 2: Sub-sector keyword override (e.g. tanning within EA 4)
-            # Can upgrade a Medium EA code to High based on specific process keywords
-            std_key = norm.replace("iso", "").replace(" ", "")
-            for (kws, override) in _EA_SUBSECTOR_HIGH_KW.get(std_key, []):
-                if any(kw in haystack for kw in kws):
-                    risk = override
-                    break
-
-            # Step 3: Keyword fallback when no EA code was set
-            if not ea_code:
-                if "9001" in norm or "27001" in norm:
-                    # For QMS/ISMS use the QMS keyword lists
-                    if any(kw in haystack for kw in _RISK_HIGH_KW):
-                        risk = "High"
-                    elif any(kw in haystack for kw in _RISK_LOW_KW):
-                        risk = "Low"
-                else:
-                    # For EMS/OH&SMS without EA code, use conservative keyword scan
-                    # Tanning/dyeing → High; everything else stays Medium
-                    high_process_kw = ("tanning", "tannery", "tabakhane", "deri işleme",
-                                       "dyeing", "boyama", "chemical production",
-                                       "kimyasal üretim", "mining", "maden")
-                    low_service_kw = ("education", "finance", "insurance", "software",
-                                      "hotel", "restaurant")
-                    if any(kw in haystack for kw in high_process_kw):
-                        risk = "High"
-                    elif any(kw in haystack for kw in low_service_kw):
-                        risk = "Low"
-
-            result[iso] = {"type": "ea", "codes": codes, "risk": risk}
+            if ea_codes is None:
+                ea_codes = [f"EA {code}" for code in infer_ea_codes(haystack)]
+            result[iso] = {
+                "type": "ea", "codes": list(ea_codes),
+                "risk": _scope_risk(iso, ea_codes, haystack) or "Medium",
+            }
 
     logger.info("[AuditSet] derive_required_scope → %s", result)
     return result
@@ -906,29 +443,34 @@ def pending_scope_suggestions(audit_set: AuditSet, *, inferred_codes: list[int] 
     """Propose missing EA and food-chain rows without updating the application."""
     if not _in_scope_review(audit_set):
         return None
-    current = audit_set.required_scope or {}
+    current = planning_scope(audit_set.required_scope)
     scope = _scope_for(audit_set)
-    has_ea = bool(audit_set.ea_code or ea_code_from_required_scope(current))
-    needs_ea = not has_ea and any(row["type"] == "ea" for row in scope.values())
+    # Check completeness per standard, not per application. One saved QMS
+    # row cannot establish the risk for EMS or OHSMS.
+    needs_ea = set()
+    for iso, row in scope.items():
+        saved = current.get(iso) or {}
+        if row["type"] == "ea" and (not saved.get("codes") or not saved.get("risk")):
+            needs_ea.add(iso)
     needs_food = any(
         row["type"] == "food" and not (current.get(iso) or {}).get("codes")
         for iso, row in scope.items()
     )
     if not (needs_ea or needs_food):
         return None
-    from calculator.advanced import _category_for_standard
     activity = f"{audit_set.scope_tr or ''} {audit_set.scope_en or ''}"
-    standards = {"ISO 9001": "QMS", "ISO 14001": "EMS", "ISO 45001": "OHSMS"}
     for iso, row in scope.items():
-        if row["type"] == "ea" and needs_ea:
-            # Use the same US rules as the advanced calculator for all activities.
-            if not row["codes"] and inferred_codes:
+        if iso in needs_ea:
+            stored_codes = (current.get(iso) or {}).get("codes")
+            if stored_codes:
+                row["codes"] = _split_ea_codes(",".join(_as_list(stored_codes)))
+            elif not row["codes"] and inferred_codes:
                 row["codes"] = [f"EA {code}" for code in inferred_codes]
-            codes = [int(code.split()[-1]) for code in row["codes"]]
-            if not codes or iso not in standards:
-                row.pop("risk", None)
+            risk = _scope_risk(iso, row["codes"], activity)
+            if risk:
+                row["risk"] = risk
             else:
-                row["risk"] = _category_for_standard(standards[iso], codes, activity)
+                row.pop("risk", None)
         elif iso in current and (row["type"] != "food" or current[iso].get("codes")):
             scope[iso] = current[iso]
     return scope
@@ -974,7 +516,7 @@ def _run_calculation(audit_set: AuditSet, *, scope_override: dict | None = None)
         from calculator.engine import calculate
         from calculator.models import ExtractedFormData, SiteInfo, StandardClassification
 
-        standards = [_CODE_TO_ISO.get(s, s) for s in (audit_set.standards or [])]
+        standards = [planning_standard(_CODE_TO_ISO.get(s, s)) for s in (audit_set.standards or [])]
         if not standards:
             return None
 
@@ -1035,7 +577,7 @@ def _run_calculation(audit_set: AuditSet, *, scope_override: dict | None = None)
                     break
 
         # Per-standard planner classifications; keep the legacy fallback for unscoped rows.
-        scope = scope_override if scope_override is not None else audit_set.required_scope or {}
+        scope = planning_scope(scope_override if scope_override is not None else audit_set.required_scope)
         classifications = [
             StandardClassification(
                 standard=iso_name,
@@ -1048,11 +590,11 @@ def _run_calculation(audit_set: AuditSet, *, scope_override: dict | None = None)
         # ── Food chain categories (ISO 22000 / FSSC 22000) ───────────────────────
         # Use the same proposed or reviewed rows as the EA risk calculation.
         # Legacy applications may only have categories in the original form.
-        food_cats = [
-            code for entry in scope.values()
-            if isinstance(entry, dict) and entry.get("type") == "food"
-            for code in _as_list(entry.get("codes"))
-        ] or _as_list(app_data.get("fsms_food_chain_categories"))
+        food_rows = [scope[iso] for iso in standards if iso in ("ISO 22000", "FSSC 22000") and iso in scope]
+        food_cats = (
+            [code for row in food_rows for code in _as_list(row.get("codes"))]
+            if food_rows else _as_list(app_data.get("fsms_food_chain_categories"))
+        )
 
         form_data = ExtractedFormData(
             org_name=audit_set.company_name or "",
@@ -1265,17 +807,20 @@ def quick_calculate(db: Session, audit_set_id: str, data: QuickCalcSchema) -> Au
     if not audit_set:
         return None
 
-    # Patch the audit set with submitted data (in-memory only, not persisted directly)
-    submitted_personnel = data.personnel.model_dump()
+    # Omitted fields are not edits. A partial recalculation must not erase
+    # shift details, repetitive roles or the original integration answers.
+    submitted_personnel = data.personnel.model_dump(exclude_unset=True)
     total_submitted = sum(
         submitted_personnel.get(k, 0)
         for k in ("full_time", "part_time", "subcontractors", "seasonal", "unskilled")
     )
     if total_submitted > 0:
-        # Only overwrite stored personnel when the caller explicitly supplies counts
-        audit_set.personnel = submitted_personnel
-        audit_set.integration_level = data.integration_level.model_dump()
-    # else: use the existing stored personnel (integration level change, scope level change, etc.)
+        audit_set.personnel = {**(audit_set.personnel or {}), **submitted_personnel}
+    if "integration_level" in data.model_fields_set:
+        audit_set.integration_level = {
+            **(audit_set.integration_level or {}),
+            **data.integration_level.model_dump(exclude_unset=True),
+        }
 
     if data.ea_code is not None:
         audit_set.ea_code = data.ea_code
@@ -1289,12 +834,7 @@ def quick_calculate(db: Session, audit_set_id: str, data: QuickCalcSchema) -> Au
     if not audit_set.required_scope:
         audit_set.required_scope = _initial_planning_scope(audit_set)
 
-    result = _run_calculation(audit_set)
-    if not result:
-        logger.warning("[AuditSet] quick_calculate: engine returned None for id=%s", audit_set_id)
-        return audit_set  # return as-is without crashing
-
-    _apply_calculation(audit_set, result)
+    result = _recalculate_or_rollback(db, audit_set)
     db.commit()
     db.refresh(audit_set)
     logger.info("[AuditSet] quick_calculate done for id=%s final_total=%s", audit_set_id, result.get("final_total"))
@@ -1318,7 +858,18 @@ def _stage_recommendations(audit_set: AuditSet, result: dict) -> dict:
     return stage_day_map
 
 
-def _apply_calculation(audit_set: AuditSet, result: dict, *, preserve_overrides: bool = False) -> None:
+def _recalculate_or_rollback(db: Session, audit_set: AuditSet) -> dict:
+    """Persist inputs and their recommendations together, or neither."""
+    result = _run_calculation(audit_set)
+    if not result:
+        missing_food = any(
+            row.get("type") == "food" and not row.get("codes")
+            for row in (audit_set.required_scope or {}).values() if isinstance(row, dict)
+        )
+        db.rollback()
+        if missing_food:
+            raise HTTPException(422, "Select the ISO 22000 food-chain category before recalculating. No changes were saved.")
+        raise HTTPException(422, "Audit days could not be calculated. No scope changes were saved.")
     previous = _stage_recommendations(audit_set, audit_set.man_day_result or {})
     audit_set.man_day_result = result
     audit_set.effective_employees = int(round(result.get("eps", 0)))
@@ -1329,13 +880,14 @@ def _apply_calculation(audit_set: AuditSet, result: dict, *, preserve_overrides:
     _writeback_personnel_split(audit_set)
     stage_day_map = _stage_recommendations(audit_set, result)
     for stage in audit_set.stages:
-        if preserve_overrides and (stage.status != "pending" or (
+        if stage.status != "pending" or (
             stage.audit_days is not None and stage.audit_days != previous.get(stage.stage_type)
-        )):
+        ):
             continue
         new_days = stage_day_map.get(stage.stage_type)
         if new_days is not None:
             stage.audit_days = new_days
+    return result
 
 
 def confirm_ea_scope(
@@ -1348,7 +900,9 @@ def confirm_ea_scope(
     if not _in_scope_review(audit_set) or audit_set.updated_at != expected_updated_at:
         raise HTTPException(409, "The application has changed. Reload and review the scope again.")
     derived = _scope_for(audit_set)
-    scope = {**derived, **(audit_set.required_scope or {})}
+    existing = planning_scope(audit_set.required_scope)
+    submitted = planning_scope(submitted)
+    scope = {**derived, **existing}
     ea_rows = [iso for iso, row in derived.items() if row.get("type") == "ea"]
     food_rows = [iso for iso, row in derived.items() if row.get("type") == "food"]
     if not ea_rows and not food_rows:
@@ -1356,8 +910,8 @@ def confirm_ea_scope(
     for iso in food_rows:
         # A legacy EA-only request can keep a previously saved category, but
         # must never silently confirm an inferred one that the planner did not see.
-        entry = submitted.get(iso, (audit_set.required_scope or {}).get(iso)) or {}
-        raw = entry.get("codes")
+        entry = submitted.get(iso, existing.get(iso)) or {}
+        raw = entry.get("codes") if isinstance(entry, dict) else None
         if not isinstance(raw, list) or not raw or any(
             not isinstance(code, str) or _food_code(code) not in ISO22000_CATEGORY_TIME for code in raw
         ):
@@ -1365,7 +919,7 @@ def confirm_ea_scope(
         scope[iso] = {"type": "food", "codes": _unique_preserve([_food_code(c) for c in raw])}
     for iso in ea_rows:
         entry = submitted.get(iso) or {}
-        raw = entry.get("codes")
+        raw = entry.get("codes") if isinstance(entry, dict) else None
         if not isinstance(raw, list) or not raw or any(
             not isinstance(c, str) or not re.fullmatch(r"(?:EA|IAF)?\s*(?:0?[1-9]|[12][0-9]|3[0-9])", c.strip(), re.I)
             for c in raw
@@ -1381,11 +935,7 @@ def confirm_ea_scope(
         audit_set.ea_code = ea_code_from_required_scope(scope)
     if food_rows and (not audit_set.ea_category or audit_set.ea_category == previous_category):
         audit_set.ea_category, _ = _derived_category_displays(scope)
-    result = _run_calculation(audit_set)
-    if not result:
-        db.rollback()
-        raise HTTPException(422, "Audit days could not be calculated. No scope changes were saved.")
-    _apply_calculation(audit_set, result, preserve_overrides=True)
+    result = _recalculate_or_rollback(db, audit_set)
     reviewed = [f"{iso}: {', '.join(scope[iso]['codes'])}" for iso in ea_rows + food_rows]
     recommendations = ", ".join(
         f"{stage.replace('_', ' ')}: {days}" for stage, days in _stage_recommendations(audit_set, result).items()
@@ -1423,12 +973,15 @@ def update_planning(
     if not audit_set:
         return None
 
+    previous_scope = planning_scope(audit_set.required_scope)
+    previous_category, _ = _derived_category_displays(audit_set.required_scope)
+    previous_inputs = (audit_set.sites, audit_set.application_data, audit_set.scope_integration_level)
+
     # ── Stage ordering: Stage 1 end MUST be strictly before Stage 2 start ──
     s1 = next((s for s in data.stages if s.stage_type == "stage_1"), None)
     s2 = next((s for s in data.stages if s.stage_type == "stage_2"), None)
     if s1 and s2 and s1.audit_date_end and s2.audit_date_start:
         if s1.audit_date_end >= s2.audit_date_start:
-            from fastapi import HTTPException
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -1451,8 +1004,7 @@ def update_planning(
         audit_set.surveillance_fee = data.surveillance_fee
     if data.currency is not None:
         if data.currency not in ("USD", "EUR", "TRY"):
-            from fastapi import HTTPException as _HTTPException
-            raise _HTTPException(400, "currency must be one of: USD, EUR, TRY")
+            raise HTTPException(400, "currency must be one of: USD, EUR, TRY")
         audit_set.currency = data.currency
     # Persist optional company fields only when provided (don't wipe on stage-only saves)
     if data.representative is not None:
@@ -1463,12 +1015,26 @@ def update_planning(
         audit_set.client_reference = data.client_reference or None
     # Persist derived scope only when the caller provides it (don't wipe on stage-only saves)
     if data.required_scope is not None:
-        audit_set.required_scope = data.required_scope
+        updated_scope = planning_scope(data.required_scope)
+        if _in_scope_review(audit_set):
+            # The separate "Edit other categories" action must never replace a
+            # newer planner decision or silently bypass review of EA/FSMS rows.
+            for iso, row in _scope_for(audit_set).items():
+                if row["type"] not in ("ea", "food"):
+                    continue
+                if iso in updated_scope and updated_scope[iso] != previous_scope.get(iso):
+                    db.rollback()
+                    raise HTTPException(409, "Review codes and categories before saving this classification.")
+                if iso in previous_scope:
+                    updated_scope[iso] = previous_scope[iso]
+        audit_set.required_scope = updated_scope
+        if data.ea_category is None and audit_set.ea_category == previous_category:
+            audit_set.ea_category, _ = _derived_category_displays(updated_scope)
         # required_scope is the authoritative classification edited during
         # application review. Keep the legacy document field synchronized
         # unless the caller explicitly supplied a separate ea_code.
         if data.ea_code is None:
-            scoped_ea_code = ea_code_from_required_scope(data.required_scope)
+            scoped_ea_code = ea_code_from_required_scope(updated_scope)
             if scoped_ea_code is not None:
                 audit_set.ea_code = scoped_ea_code or None
     if data.scope_integration_level is not None:
@@ -1486,7 +1052,7 @@ def update_planning(
         # application and the original uploaded objects.
         audit_set.application_data = {
             **(audit_set.application_data or {}),
-            **data.application_data.model_dump(),
+            **data.application_data.model_dump(exclude_unset=True),
         }
         flag_modified(audit_set, "application_data")
     if data.sites is not None:
@@ -1550,6 +1116,14 @@ def update_planning(
     # documents stop showing "None" for EA/IAF Code. The user's manual
     # ea_code from the payload wins because that branch runs above.
     _auto_populate_ea_fields(audit_set)
+
+    changed_inputs = previous_inputs != (audit_set.sites, audit_set.application_data, audit_set.scope_integration_level)
+    changed_scope = data.required_scope is not None and previous_scope != audit_set.required_scope
+    if (changed_inputs or changed_scope) and audit_set.status in {"draft", "planning"}:
+        # Unconfirmed applications get a fresh preview only. Fee/date/team
+        # saves never trigger the engine or change stage-day assignments.
+        if audit_set.man_day_result and not pending_scope_suggestions(audit_set):
+            _recalculate_or_rollback(db, audit_set)
 
     if audit_set.status == "draft":
         audit_set.status = "planning"

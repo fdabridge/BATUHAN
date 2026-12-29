@@ -25,10 +25,11 @@ from docxtpl import DocxTemplate
 from audit_set.committee_slots import committee_member_name, planned_committee_chair
 from audit_set.audit_types import is_surveillance_like_audit_type
 from audit_set.report_signature_rules import audit_set_has_stage1_extra_review
-from audit_set.scope_fields import effective_ea_code
+from audit_set.scope_fields import effective_ea_code, planning_scope
 from auditors.qualification_scope import (
     normalize_scope_code,
     normalize_scope_type,
+    normalize_standard,
 )
 from site_addresses import additional_sites
 
@@ -170,14 +171,12 @@ def _fmt_fee(val, currency: str = "USD") -> str:
 # Auditor scope-coverage helpers
 # --------------------------------------------------------------------------- #
 def _norm_std(name: str) -> str:
-    """Normalise a standard name for matching: lowercase, drop ':YYYY' suffix."""
-    base = (name or "").split(":")[0]
-    return base.replace(" ", "").lower()
+    return normalize_standard(name)
 
 
 def _std_match(a: str, b: str) -> bool:
     na, nb = _norm_std(a), _norm_std(b)
-    return bool(na) and (na == nb or na in nb or nb in na)
+    return bool(na) and na == nb
 
 
 def _compute_covered_scope(qualifications, required_scope: dict) -> dict:
@@ -228,7 +227,7 @@ def _covered_codes_display(covered: dict) -> str:
 def _extract_complexity_category(man_day: dict) -> str:
     """Low/Medium/High complexity for EMS/OHSMS, read from man_day_result."""
     for sr in (man_day.get("standard_results") or []):
-        if sr.get("standard") in ("ISO 14001:2015", "ISO 45001:2018"):
+        if _norm_std(sr.get("standard")) in ("14001", "45001"):
             return sr.get("category", "") or ""
     return ""
 
@@ -289,7 +288,7 @@ def build_base_context(audit_set, stage, org_attendees: list | None = None) -> d
     sites = [_normalize_site(s) for s in sites_raw]
     calculation_sites = [_normalize_site(s) for s in configured_sites]
     integration_level = audit_set.integration_level or {}
-    required_scope = getattr(audit_set, "required_scope", None) or {}
+    required_scope = planning_scope(getattr(audit_set, "required_scope", None))
     application_data = {
         "fsms_haccp_studies": None,
         "fsms_seasonal_production": False,
@@ -300,6 +299,16 @@ def build_base_context(audit_set, stage, org_attendees: list | None = None) -> d
     }
     audit_type = audit_set.audit_type or ""
     standards_codes = audit_set.standards or []
+    ea_code = effective_ea_code(required_scope, audit_set.ea_code)
+    ea_category = audit_set.ea_category or ""
+    if any(_std_match(code, "FSMS") for code in standards_codes):
+        categories = _scope_codes_for_standard(required_scope, "FSMS")
+        food_display = ", ".join(code.upper() for code in categories)
+        ea_category = ea_category or food_display
+        # Legacy food-only forms use the shared code slot. Never substitute
+        # a food category for missing EA codes in an integrated application.
+        if not any(_norm_std(code) in {"9001", "14001", "45001"} for code in standards_codes):
+            ea_code = ea_code or food_display
     standards_full = [STANDARD_NAMES[c] for c in standards_codes if c in STANDARD_NAMES]
 
     is_initial = audit_type == "initial"
@@ -457,11 +466,8 @@ def build_base_context(audit_set, stage, org_attendees: list | None = None) -> d
         "non_applicable_clauses": audit_set.non_applicable_clauses or "",
         # required_scope is revised during application review; prefer it over
         # the legacy top-level value so regenerated plans never show stale EA.
-        "ea_code": effective_ea_code(
-            getattr(audit_set, "required_scope", None),
-            audit_set.ea_code,
-        ),
-        "ea_category": audit_set.ea_category or "",
+        "ea_code": ea_code,
+        "ea_category": ea_category,
         "ea_technical_area": audit_set.ea_technical_area or "",
         "effective_employees": audit_set.effective_employees,
         # `plan_number` in documents shows the client_reference if the user set one,

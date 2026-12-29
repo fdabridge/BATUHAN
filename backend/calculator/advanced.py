@@ -13,6 +13,12 @@ from pydantic import BaseModel, Field, model_validator
 
 from .engine import _lookup_standard, _round_audit
 from .models import ExtractedFormData, StandardClassification
+from .scope_rules import (
+    FOOD_KEYWORDS as _FOOD_KEYWORDS,
+    category_for_standard as _category_for_standard,
+    infer_ea_codes,
+    infer_food_categories,
+)
 
 
 STANDARD_NAMES: dict[str, str] = {
@@ -68,79 +74,6 @@ EA_CODE_NAMES: dict[int, str] = {
     39: "Other social services",
 }
 
-_EA_KEYWORDS: dict[int, tuple[str, ...]] = {
-    1: ("agriculture", "farming", "forestry", "fishery", "aquaculture", "livestock"),
-    2: ("mining", "quarrying", "mineral extraction", "coal extraction"),
-    3: ("food", "beverage", "bakery", "dairy", "meat", "tobacco", "confectionery"),
-    4: ("textile", "garment", "clothing", "fabric", "weaving", "knitting"),
-    5: ("leather", "tanning", "footwear"),
-    6: ("wood", "timber", "sawmill", "carpentry", "joinery"),
-    7: ("paper", "pulp", "cardboard", "paperboard"),
-    8: ("publishing", "book publisher", "journal publisher"),
-    9: ("printing", "print shop", "flexography", "gravure"),
-    10: ("petroleum refinery", "oil refinery", "coke production", "fuel refining"),
-    11: ("nuclear fuel", "uranium", "radioactive"),
-    12: ("chemical", "petrochemical", "fertilizer", "paint", "detergent", "resin"),
-    13: ("pharmaceutical", "medicine", "drug manufacturing", "vaccine"),
-    14: ("rubber", "plastic", "polymer", "injection moulding"),
-    15: ("glass", "ceramic", "tile", "brick", "mineral product"),
-    16: ("concrete", "cement", "lime", "plaster", "mortar", "precast"),
-    17: ("steel", "aluminium", "aluminum", "foundry", "forging", "metal fabrication"),
-    18: ("machinery", "industrial equipment", "pump", "compressor", "machine tool"),
-    19: ("electrical", "electronics", "semiconductor", "optical equipment", "switchgear"),
-    20: ("shipbuilding", "ship repair", "marine vessel", "yacht"),
-    21: ("aerospace", "aircraft", "aviation", "spacecraft", "satellite"),
-    22: ("automotive", "vehicle", "locomotive", "rail vehicle", "motorcycle"),
-    23: ("furniture manufacturing", "jewellery", "toy manufacturing", "musical instrument"),
-    24: ("recycling", "material recovery", "scrap processing"),
-    25: ("electricity generation", "power plant", "solar power", "wind power"),
-    26: ("gas supply", "gas distribution", "natural gas network"),
-    27: ("water supply", "water treatment", "water distribution"),
-    28: ("construction", "civil engineering", "building contractor", "infrastructure"),
-    29: ("wholesale", "retail", "trade", "distribution", "import", "export"),
-    30: ("hotel", "restaurant", "catering", "hospitality", "accommodation"),
-    31: ("transport", "logistics", "freight", "warehousing", "courier", "telecommunication"),
-    32: ("financial", "banking", "insurance", "real estate", "leasing"),
-    33: ("information technology", "software", "cloud", "cybersecurity", "data centre", "saas"),
-    34: ("engineering services", "testing laboratory", "research and development", "architectural"),
-    35: ("consulting", "legal services", "accounting", "facility management", "cleaning"),
-    36: ("public administration", "government agency", "ministry", "public authority"),
-    37: ("education", "training", "school", "university", "academy"),
-    38: ("healthcare", "hospital", "clinic", "medical services", "social work", "dental"),
-    39: ("waste collection", "sewage", "remediation", "media production", "recreation"),
-}
-
-_QMS_HIGH = {1, 2, 3, 10, 11, 12, 13, 14, 16, 18, 19, 20, 21, 24, 25, 26, 28, 38}
-_QMS_LOW = {4, 5, 7, 8, 29, 30, 32, 33, 35, 37}
-_EMS_HIGH = {2, 5, 7, 9, 10, 12, 13, 15, 16, 17, 20, 24, 25, 26, 28, 39}
-_EMS_LOW = {8, 29, 30, 33, 34, 35, 37, 38}
-_EMS_LIMITED = {32, 36}
-_OHS_HIGH = {1, 2, 10, 12, 13, 17, 20, 24, 25, 28, 39}
-_OHS_LOW = {8, 29, 30, 32, 33, 35, 36, 37}
-
-_FOOD_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "AI": ("animal farming", "livestock farming", "cattle farm", "poultry farm"),
-    "AII": ("fish farming", "farming of fish", "aquaculture", "seafood farming", "farming of seafood"),
-    "BI": ("plant handling", "harvesting fruit", "harvesting vegetable"),
-    "BII": ("grain handling", "pulse handling", "grain storage"),
-    "CI": ("meat processing", "meat product", "poultry processing", "fish processing", "seafood processing",
-           "dairy processing", "milk processing", "yogurt production", "cheese production", "egg processing",
-           "döner", "doner", "kebap", "kebab"),
-    "CII": ("fresh produce", "fresh fruit", "fresh vegetable", "fresh juice"),
-    "CIII": ("ready meal", "sandwich", "prepared food", "ready-to-eat", "hazır yemek", "hazır gıda", "hazır tüketim"),
-    "CIV": ("bakery", "bread", "confectionery", "snack", "canned", "pasta", "beverage"),
-    "D": ("animal feed", "pet food", "feedstuff"),
-    "E": ("catering", "restaurant", "canteen", "food service"),
-    "FI": ("food retail", "supermarket", "food wholesale"),
-    "FII": ("food broker", "food trader", "food distribution"),
-    "G": ("food storage", "cold chain", "food logistics", "food warehousing"),
-    "H": ("food service support", "food transport service", "transport support"),
-    "I": ("food packaging", "packaging material", "food contact material"),
-    "J": ("food equipment", "processing equipment", "vending machine"),
-    "K": ("food chemical", "food additive", "food enzyme", "ingredient manufacture"),
-    "BIII": ("plant pre-process", "sorting plant", "packing whole plant"),
-    "C0": ("slaughter", "slaughterhouse", "abattoir"),
-}
 
 _MEDICAL_KEYWORDS: dict[str, tuple[str, ...]] = {
     "Active medical devices": ("medical device", "diagnostic device", "monitor", "imaging"),
@@ -344,50 +277,12 @@ def _normalise_ea_codes(values: list[str]) -> list[int]:
 
 def _infer_ea_codes(scope: str) -> list[int]:
     text = scope.casefold()
-    scored: list[tuple[int, int]] = []
-    for code, keywords in _EA_KEYWORDS.items():
-        score = sum(1 for keyword in keywords if keyword in text)
-        if score:
-            scored.append((score, code))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return [code for _, code in scored[:5]]
-
-
-def _highest_category(categories: list[str], *, allow_limited: bool) -> str:
-    order = {"Limited": 0, "Low": 1, "Medium": 2, "High": 3}
-    if not categories:
-        return "Medium"
-    selected = max(categories, key=lambda value: order.get(value, 2))
-    if selected == "Limited" and not allow_limited:
-        return "Low"
-    return selected
-
-
-def _category_for_standard(standard: str, codes: list[int], scope: str) -> str:
-    text = scope.casefold()
-    if standard == "QMS":
-        values = ["High" if c in _QMS_HIGH else "Low" if c in _QMS_LOW else "Medium" for c in codes]
-        if any(word in text for word in ("nuclear", "pharmaceutical", "high-rise", "load-bearing")):
-            values.append("High")
-        return _highest_category(values, allow_limited=False)
-    if standard == "EMS":
-        values = [
-            "High" if c in _EMS_HIGH else "Limited" if c in _EMS_LIMITED
-            else "Low" if c in _EMS_LOW else "Medium"
-            for c in codes
-        ]
-        if any(word in text for word in ("tanning", "hazardous waste", "wastewater", "smelting")):
-            values.append("High")
-        return _highest_category(values, allow_limited=True)
-    if standard == "OHSMS":
-        values = ["High" if c in _OHS_HIGH else "Low" if c in _OHS_LOW else "Medium" for c in codes]
-        if any(word in text for word in ("tanning", "dyeing", "explosive", "major accident")):
-            values.append("High")
-        return _highest_category(values, allow_limited=False)
-    return "Medium"
+    return infer_ea_codes(text)
 
 
 def _keyword_codes(scope: str, mapping: dict[str, tuple[str, ...]]) -> list[str]:
+    if mapping is _FOOD_KEYWORDS:
+        return infer_food_categories(scope)
     text = scope.casefold()
     return [code for code, keywords in mapping.items() if any(keyword in text for keyword in keywords)]
 

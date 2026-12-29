@@ -5,8 +5,24 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from auditors.qualification_scope import normalize_standard
+
 
 _EA_SCOPE_TYPES = {"ea", "ea_code", "ea_codes", "iaf"}
+_PLANNING_KEYS = {
+    "9001": "ISO 9001", "14001": "ISO 14001", "45001": "ISO 45001",
+    "22000": "ISO 22000", "fssc22000": "FSSC 22000",
+}
+
+
+def planning_standard(name: str) -> str:
+    return _PLANNING_KEYS.get(normalize_standard(name), name)
+
+
+def planning_scope(scope: dict | None) -> dict:
+    """Resolve legacy aliases on read. An explicit current row wins, even if cleared."""
+    rows = scope or {}
+    return {planning_standard(key): rows.get(planning_standard(key), row) for key, row in rows.items()}
 
 
 def _normalise_ea_code(value: Any) -> str | None:

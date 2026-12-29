@@ -187,6 +187,132 @@ def payload_for_closed(case):
 CHEMICAL_SCOPE = "Production and sales of industrial, food, feed and pharmaceutical chemicals"
 
 
+@pytest.mark.parametrize("activity,expected", [
+    (CHEMICAL_SCOPE, ["K"]),
+    ("Manufacturing of food-grade chemicals", ["K"]),
+    ("Production of food additives and animal feed", ["D", "K"]),
+    ("Steam systems for food equipment", ["J"]),
+    ("Food service support", ["H"]),
+    ("Catering and food service support", ["E", "H"]),
+    ("Fresh vegetables", ["CII"]),
+    ("Döner, ready meals and sandwiches", ["CI", "CIII"]),
+    ("Tea and chocolate manufacturing", ["CIV"]),
+    ("Farm price analysis by our steam equipment team", []),
+])
+def test_planner_and_calculator_suggest_same_food_scope(activity, expected):
+    from calculator.advanced import AdvancedCalculationRequest, _classify_scope
+    data = AdvancedCalculationRequest(scope=activity, standards=["FSMS"])
+    assert _classify_scope(data)[0].codes == expected
+    assert service.derive_required_scope(["FSMS"], None, activity, None)["ISO 22000"]["codes"] == expected
+
+
+def test_integrated_calculator_uses_the_same_classification_as_planner():
+    from calculator.advanced import AdvancedCalculationRequest, calculate_advanced
+    result = calculate_advanced(AdvancedCalculationRequest(
+        scope=CHEMICAL_SCOPE, standards=["QMS", "FSMS"], full_time_personnel=5, audit_type="surveillance",
+    ))
+    assert [row.codes for row in result.classifications] == [["EA 12"], ["K"]]
+    assert result.classifications[0].category == "High"
+    assert result.final_audit_time > 0
+    manual = calculate_advanced(AdvancedCalculationRequest(
+        scope=CHEMICAL_SCOPE, standards=["FSMS"], food_chain_categories=["CI", "CIII"],
+    ))
+    assert manual.classifications[0].codes == ["CI", "CIII"]
+
+
+@pytest.mark.parametrize("codes", ["EA 35, EA 28", "EA 28, EA 35", None])
+def test_multi_activity_risk_does_not_depend_on_first_code(codes):
+    from calculator.advanced import AdvancedCalculationRequest, _classify_scope
+    standards = ["QMS", "EMS", "OHSMS"]
+    planner = service.derive_required_scope(standards, None, DAG_SCOPE, codes)
+    rows = _classify_scope(AdvancedCalculationRequest(
+        scope=DAG_SCOPE, standards=standards, manual_ea_codes=[codes] if codes else [],
+    ))
+    for row in rows:
+        assert set(row.codes) == set(planner[row.standard]["codes"]) == {"EA 28", "EA 35"}
+        assert row.category == planner[row.standard]["risk"] == "High"
+
+
+def test_partial_legacy_scope_keeps_reviewed_rows_and_calculates_missing_one(review):
+    db, client, _ = review
+    case = make_case(db, scope=CHEMICAL_SCOPE, standards=["QMS", "EMS", "FSMS"])
+    case.required_scope = {
+        "ISO 9001:2015": {"type": "ea", "codes": ["EA 29"], "risk": "Low"},
+        "FSMS": {"type": "food", "codes": ["CII"]},
+    }
+    db.commit()
+    proposed = case.scope_suggestions
+    assert proposed["ISO 9001"] == case.required_scope["ISO 9001:2015"]
+    assert proposed["ISO 22000"] == case.required_scope["FSMS"]
+    assert proposed["ISO 14001"] == {"type": "ea", "codes": ["EA 12"], "risk": "High"}
+    assert case.provisional_man_day_result["standard_results"][2]["fsms_category_codes"] == ["CII"]
+    response = client.post(f"/audit-sets/{case.id}/confirm-ea-scope", json={
+        "required_scope": proposed, "expected_updated_at": case.updated_at.isoformat(),
+    })
+    assert response.status_code == 200, response.text
+    assert case.required_scope == proposed
+    assert case.scope_suggestions is None
+    assert case.ea_code == "EA 29, EA 12"
+
+
+def test_recalculate_rolls_back_failed_edits_and_returns_an_error(review):
+    db, client, _ = review
+    case = make_case(db, scope="Unclear production process", standards=["FSMS"])
+    case.application_data = {"fsms_food_chain_categories": ["CI"]}
+    case.required_scope = {"ISO 22000": {"type": "food", "codes": []}}
+    db.commit()
+    response = client.post(f"/audit-sets/{case.id}/quick-calculate", json={
+        "scope_integration_level": "High", "personnel": {"full_time": 150},
+    })
+    assert response.status_code == 422
+    assert "food-chain category" in response.json()["detail"]
+    assert case.personnel == {"full_time": 9} and case.scope_integration_level == "Medium"
+    assert case.man_day_result is None and all(stage.audit_days is None for stage in case.stages)
+
+
+def test_quick_calculation_preserves_omitted_inputs_and_protected_days(review):
+    db, client, _ = review
+    case = make_case(db)
+    roles = [{"activity": "Assembly", "employee_count": 4}]
+    case.personnel = {"full_time": 9, "part_time": 2, "shift_count": 3, "repetitive_roles": roles}
+    case.integration_level = {"document_management": True}
+    case.stages[0].audit_days = 6.5
+    case.stages[1].status = "completed"
+    db.commit()
+    for updates in ({}, {"personnel": {"full_time": 10}}, {"scope_integration_level": "High"}):
+        response = client.post(f"/audit-sets/{case.id}/quick-calculate", json=updates)
+        assert response.status_code == 200, response.text
+        assert case.personnel["shift_count"] == 3 and case.personnel["part_time"] == 2
+        assert case.personnel["repetitive_roles"] == roles
+        assert case.integration_level == {"document_management": True}
+        assert [stage.audit_days for stage in case.stages] == [6.5, None]
+    assert case.personnel["full_time"] == 10 and case.scope_integration_level == "High"
+
+
+def test_changed_haccp_studies_refresh_days_without_dropping_evidence_or_other_inputs(review):
+    db, client, _ = review
+    case = make_case(db, 14, "Döner and prepared food", ["FSMS"])
+    case.application_data = {**case.application_data, "fsms_seasonal_production": True, "fsms_haccp_studies": 1}
+    db.commit()
+    url = f"/audit-sets/{case.id}"
+    response = client.post(f"{url}/confirm-ea-scope", json={
+        "required_scope": case.scope_suggestions, "expected_updated_at": case.updated_at.isoformat(),
+    })
+    assert response.status_code == 200
+    assert case.man_day_result["final_total"] == 2.5
+    response = client.put(f"{url}/planning", json={"application_data": {"fsms_haccp_studies": 3}})
+    assert response.status_code == 200
+    assert case.application_data["fsms_seasonal_production"] is True
+    assert case.application_data["company_document_manifest"] == [{"id": "evidence"}]
+    assert case.man_day_result["final_total"] == 3.5
+    assert [stage.audit_days for stage in case.stages] == [1.0, 2.5]
+    response = client.put(f"{url}/planning", json={
+        "required_scope": {"ISO 22000": {"type": "food", "codes": ["K"]}},
+    })
+    assert response.status_code == 409
+    assert case.required_scope["ISO 22000"]["codes"] == ["CI", "CIII"]
+
+
 @pytest.mark.parametrize("empty_row", [False, True])
 def test_surveillance_qms_fsms_chemical_review(review, empty_row):
     db, client, _ = review
@@ -216,6 +342,27 @@ def test_surveillance_qms_fsms_chemical_review(review, empty_row):
     assert saved["stages"][0]["audit_days"] == saved["man_day_result"]["final_surv1"]
     assert saved["workflow_status"] == "pending_review"
     assert "ISO 22000: K" in db.query(AuditSetStatusEvent).one().notes
+
+
+@pytest.mark.parametrize("visit,expected", [
+    ("surveillance_1", 2.0), ("surveillance_2", 2.0), ("scope_extension", 2.0),
+    ("recertification", 2.5),
+])
+def test_integrated_follow_up_sums_standards_before_reduction(review, visit, expected):
+    db, client, _ = review
+    case = make_case(db, 5, CHEMICAL_SCOPE, ["QMS", "FSMS"], visit)
+    result = case.provisional_man_day_result
+    assert [row["base_surv"] for row in result["standard_results"]] == [1.0, 1.0]
+    assert [row["base_recert"] for row in result["standard_results"]] == [1.5, 1.5]
+    assert result["final_surv1"] == result["final_surv2"] == 2.0
+    assert result["final_recert"] == result["final_recert_ph1"] + result["final_recert_ph2"] == 2.5
+    assert result["final_total"] == result["final_ph1"] + result["final_ph2"] == 3.5
+    response = client.post(f"/audit-sets/{case.id}/confirm-ea-scope", json={
+        "required_scope": case.scope_suggestions, "expected_updated_at": case.updated_at.isoformat(),
+    })
+    assert response.status_code == 200
+    assert case.stages[0].audit_days == expected
+    assert case.man_day_result == result
 
 
 def test_fee_save_does_not_confirm_food_or_replace_earlier_ea_selection(review):

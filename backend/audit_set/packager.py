@@ -292,27 +292,35 @@ def apply_fr217_fr218_checkbox_selection(
 
             # IAF/EA matrix for QMS, EMS, and OHSMS.
             ea_rows = tables[4].findall(q("tr"))
-            ea_scopes = (
-                set(context.get("qms_scope_codes") or []),
-                set(context.get("ems_scope_codes") or []),
-                set(context.get("ohsms_scope_codes") or []),
-            )
+            def ea_key(value: str) -> str:
+                token = compact(value)
+                return token.lstrip("0") if token.isdigit() else token
+
+            ea_scopes = [
+                {ea_key(value) for value in context.get(key) or []}
+                for key in ("qms_scope_codes", "ems_scope_codes", "ohsms_scope_codes")
+            ]
             for row in ea_rows[1:]:
                 cells = row.findall(q("tc"))
                 if len(cells) < 5:
                     continue
-                code = compact(text_of(cells[0]))
+                code = ea_key(text_of(cells[0]))
                 for offset, selected_codes in enumerate(ea_scopes, 2):
                     set_cell(cells[offset], bool(code and code in selected_codes))
 
             # FSMS categories/subcategories.
+            # R9 prints the animal-primary-conversion code C0 with the letter O.
+            def food_key(value: str) -> str:
+                token = compact(value)
+                return "c0" if token == "co" else token
+
+            selected_food = {food_key(value) for value in context.get("fsms_scope_codes") or []}
             for row in tables[5].findall(q("tr"))[1:]:
                 cells = row.findall(q("tc"))
                 if len(cells) < 2:
                     continue
-                match = re.search(r"(?:[A-Z]+)\s*[–-]", text_of(cells[1]))
-                code = compact(match.group(0).split("–")[0].split("-")[0]) if match else ""
-                set_cell(cells[1], bool(code and code in set(context.get("fsms_scope_codes") or [])))
+                match = re.search(r"\b([A-Z]+0?)\s*[–-]", text_of(cells[1]))
+                set_cell(cells[1], bool(match and food_key(match[1]) in selected_food))
 
             # MDQMS A.1.x groups; merged group labels continue over sub-rows.
             current_mdqms_code = ""
@@ -443,24 +451,12 @@ def render_single_document(audit_set, db, fr_number: str, stage_type: str) -> tu
 
     org_attendees = _resolve_org_attendees(audit_set, db)
     auditor_lookup = _build_auditor_lookup(audit_set)
-    required_scope = audit_set.required_scope or {}
     standards_codes = audit_set.standards or []
 
     ctx = build_base_context(audit_set, stage, org_attendees=org_attendees)
-    ctx.update(build_auditor_scope_strings(stage, auditor_lookup, required_scope))
+    ctx.update(build_auditor_scope_strings(stage, auditor_lookup, ctx["required_scope"]))
     if not ctx.get("lead_auditor_codes"):
-        ctx["lead_auditor_codes"] = audit_set.ea_code or ""
-    # FSMS fallback: ea_code and ea_category are not stored on AuditSet for
-    # ISO 22000 (required_scope uses type="food" which _first_ea_code_from_scope
-    # ignores; the frontend sends no ea_category field). Derive both from the
-    # food-chain codes already stored in required_scope.
-    if "FSMS" in standards_codes:
-        _fsms_entry = required_scope.get("ISO 22000:2018") or required_scope.get("FSMS") or {}
-        _fsms_codes = _fsms_entry.get("codes") or []
-        if not ctx.get("ea_code") and _fsms_codes:
-            ctx["ea_code"] = ", ".join(_fsms_codes)
-        if not ctx.get("ea_category") and _fsms_codes:
-            ctx["ea_category"] = ", ".join(_fsms_codes)
+        ctx["lead_auditor_codes"] = ctx.get("ea_code") or ""
 
     if fr_number == "FR.211":
         ctx["assessed_person_name"] = ctx.get("lead_auditor_name", "") or ""
@@ -488,7 +484,6 @@ def build_audit_set_zip(audit_set, db) -> bytes:
     """Build the full rendered-document ZIP for an `AuditSet`."""
     document_set, missing_templates = resolve_document_set(audit_set)
     stages_by_type = {s.stage_type: s for s in (audit_set.stages or [])}
-    required_scope = audit_set.required_scope or {}
     standards_codes = audit_set.standards or []
     auditor_lookup = _build_auditor_lookup(audit_set)
     org_attendees = _resolve_org_attendees(audit_set, db)
@@ -506,21 +501,10 @@ def build_audit_set_zip(audit_set, db) -> bytes:
                 continue
 
             ctx = build_base_context(audit_set, stage, org_attendees=org_attendees)
-            ctx.update(build_auditor_scope_strings(stage, auditor_lookup, required_scope))
+            ctx.update(build_auditor_scope_strings(stage, auditor_lookup, ctx["required_scope"]))
             # EA-code fallback for FR.224 display when the auditor profile is incomplete.
             if not ctx.get("lead_auditor_codes"):
-                ctx["lead_auditor_codes"] = audit_set.ea_code or ""
-            # FSMS fallback: ea_code and ea_category are not stored on AuditSet for
-            # ISO 22000 (required_scope uses type="food" which _first_ea_code_from_scope
-            # ignores; the frontend sends no ea_category field). Derive both from the
-            # food-chain codes already stored in required_scope.
-            if "FSMS" in standards_codes:
-                _fsms_entry = required_scope.get("ISO 22000:2018") or required_scope.get("FSMS") or {}
-                _fsms_codes = _fsms_entry.get("codes") or []
-                if not ctx.get("ea_code") and _fsms_codes:
-                    ctx["ea_code"] = ", ".join(_fsms_codes)
-                if not ctx.get("ea_category") and _fsms_codes:
-                    ctx["ea_category"] = ", ".join(_fsms_codes)
+                ctx["lead_auditor_codes"] = ctx.get("ea_code") or ""
             team = build_team_members(stage, auditor_lookup, standards_codes)
 
             for doc in doc_specs:
