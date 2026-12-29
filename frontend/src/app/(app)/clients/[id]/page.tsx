@@ -7,6 +7,7 @@ import { ArrowLeft, ChevronDown, ChevronRight, Download, Loader2, Pencil, Check,
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import api from '@/lib/api'
 import { auditTypeLabel, isSurveillanceWorkflowAudit } from '@/lib/auditTypes'
+import { FOOD_CHAIN_CATEGORIES } from '@/lib/foodChainCategories'
 import { useAuth } from '@/lib/auth'
 import { useManualActionDates } from '@/lib/useManualActionDates'
 import { CertBadge } from '@/components/ui/CertBadge'
@@ -371,15 +372,18 @@ function PlanOverview({
   // Scope editor state
   const suggestions = data.scope_suggestions
   const rs = suggestions ?? data.required_scope
-  const canConfirmEA = ['admin', 'planner', 'planner_us'].includes(userRole)
+  const canConfirmScope = ['admin', 'planner', 'planner_us'].includes(userRole)
     && data.submitted_via_portal && ['pending_review', 'in_planning'].includes(data.workflow_status ?? '')
     && ['draft', 'planning'].includes(data.status)
-    && Object.values(rs ?? {}).some(entry => entry.type === 'ea')
+    && Object.values(rs ?? {}).some(entry => entry.type === 'ea' || entry.type === 'food')
+  const preview = data.provisional_man_day_result
+  const previewDays = preview && (recommendedDays('', preview, data.audit_type ?? null) ?? preview.final_total)
   const [scopeEditing, setScopeEditing] = useState(false)
   const [scopeDraft, setScopeDraft] = useState<RequiredScope>(rs ?? {})
   const [scopeVersion, setScopeVersion] = useState(data.updated_at)
   const [scopeError, setScopeError] = useState('')
-  const [reviewEA, setReviewEA] = useState(false)
+  const [reviewScope, setReviewScope] = useState(false)
+  const missingFood = Object.values(scopeDraft).some(row => row.type === 'food' && !row.codes.length)
   const [newCodeInput, setNewCodeInput] = useState<Record<string, string>>({})
   const [scopeSaved, setScopeSaved] = useState(false)
   // Keep draft in sync whenever server data changes (but not while the user is editing)
@@ -387,11 +391,11 @@ function PlanOverview({
     if (!scopeEditing) setScopeDraft(rs ?? {})
   }, [rs, scopeEditing])
 
-  function openScopeReview(confirmEA: boolean) {
-    setScopeDraft(confirmEA ? suggestions ?? rs ?? {} : data.required_scope ?? {})
+  function openScopeReview(confirmScope: boolean) {
+    setScopeDraft(confirmScope ? rs ?? {} : data.required_scope ?? {})
     setNewCodeInput({})
     setScopeVersion(data.updated_at)
-    setReviewEA(confirmEA)
+    setReviewScope(confirmScope)
     setScopeError('')
     setScopeEditing(true)
   }
@@ -516,7 +520,7 @@ function PlanOverview({
 
   const { mutate: saveScope, isPending: savingScope } = useMutation({
     mutationFn: (draft: RequiredScope) =>
-      reviewEA || !scopeEditing
+      reviewScope || !scopeEditing
         ? api.post<AuditSetResponse>(`/audit-sets/${auditSetId}/confirm-ea-scope`, {
             required_scope: draft, expected_updated_at: scopeEditing ? scopeVersion : data.updated_at,
           })
@@ -761,49 +765,51 @@ function PlanOverview({
           <div className="col-span-3">
             <div className="mb-1 flex items-center justify-between">
               <p className="font-medium uppercase tracking-wide text-gray-400" style={{ fontSize: 11 }}>
-                {suggestions ? 'Required scope · awaiting EA review' : 'Required scope'}
+                {suggestions ? 'Required scope · awaiting review' : 'Required scope'}
               </p>
-              {!scopeEditing && canConfirmEA && Object.values(data.required_scope ?? {}).some(row => row.type !== 'ea') && (
+              {!scopeEditing && canConfirmScope && Object.values(data.required_scope ?? {}).some(row => row.type !== 'ea' && row.type !== 'food') && (
                 <button type="button" onClick={() => openScopeReview(false)}
                   className="ml-auto mr-4 text-xs text-certiva-primary hover:underline">
                   Edit other categories
                 </button>
               )}
-              {!scopeEditing && (!suggestions || canConfirmEA) && (
+              {!scopeEditing && (!suggestions || canConfirmScope) && (
                 <button
                   type="button"
-                  onClick={() => openScopeReview(!!canConfirmEA)}
+                  onClick={() => openScopeReview(!!canConfirmScope)}
                   className="flex items-center gap-1 text-xs text-certiva-primary hover:underline"
                 >
-                  <Pencil size={11} /> {suggestions ? 'Adjust codes and risk' : 'Edit'}
+                  <Pencil size={11} /> {suggestions ? 'Review codes and categories' : 'Edit'}
                 </button>
               )}
             </div>
 
-            {suggestions && (
+            {suggestions && !scopeEditing && (
               <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-                <p>{data.provisional_man_day_result
-                  ? 'Suggested codes and risk levels use the US calculation rules. Confirm as shown or adjust them.'
+                <p>{preview
+                  ? 'Check the proposed scope below. Confirm as shown or adjust it before saving.'
+                  : missingFood ? 'Select the ISO 22000 food-chain category in Review codes and categories to calculate audit days.'
                   : 'The calculation needs a confirmed activity classification.'}</p>
                 {Array.from(new Set(Object.values(suggestions).filter(row => row.type === 'ea').flatMap(row => row.codes)))
                   .map(code => <span key={code} className="mr-3 inline-block font-semibold">
                     {code}{code === 'EA 28' ? ' · Construction / installation' : code === 'EA 35' ? ' · Other services' : ''}
                   </span>)}
-                {!Object.values(suggestions).some(row => row.type === 'ea' && row.codes.length) && (
+                {Object.values(suggestions).some(row => row.type === 'ea' && !row.codes.length) && (
                   <p>{data.eaAssistPending ? 'Checking the activity description…' :
                     data.eaAssistUnavailable ? 'AI review is unavailable. Enter the codes and risk manually or retry later.' :
                     'No reliable match. Enter the codes and risk manually.'}</p>
                 )}
-                {data.provisional_man_day_result && <p className="mt-1">
-                  Estimated initial audit: {data.provisional_man_day_result.final_total} days · MD 11: {data.provisional_man_day_result.scope_integration_level ?? 'Medium'}. Saved stage days change only on confirmation.
+                {preview && <p className="mt-1">
+                  {auditTypeLabel(data.audit_type)} estimate: {previewDays} {previewDays === 1 ? 'day' : 'days'}
+                  {preview.standards.length > 1 && <> · MD 11: {preview.scope_integration_level ?? 'Medium'}</>}. Saved stage days change only on confirmation.
                 </p>}
-                {!scopeEditing && canConfirmEA && data.provisional_man_day_result && (
+                {canConfirmScope && preview && (
                   <button type="button" disabled={savingScope} onClick={() => saveScope(suggestions)}
                     className="mt-2 rounded-lg bg-certiva-primary px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">
                     Confirm suggestions and recalculate
                   </button>
                 )}
-                {!scopeEditing && scopeError && <p role="alert" className="mt-2 text-red-700">{scopeError}</p>}
+                {scopeError && <p role="alert" className="mt-2 text-red-700">{scopeError}</p>}
               </div>
             )}
             {!scopeEditing ? (
@@ -820,7 +826,7 @@ function PlanOverview({
                       </span>
                     ) : entry.codes.map((code) => (
                       <span key={code} className="rounded px-2 py-0.5 text-xs font-medium" style={scopeBadgeStyle(entry.type, code)}>
-                        {code}
+                        {entry.type === 'food' ? FOOD_CHAIN_CATEGORIES.find(item => item.code === code)?.label ?? code : code}
                       </span>
                     ))}
                     {entry.type === 'ea' && entry.risk && (
@@ -838,7 +844,7 @@ function PlanOverview({
             ) : (
               /* ── EDIT MODE — removable chips + add-code input per standard ── */
               <div className="space-y-2">
-                {Object.entries(scopeDraft).filter(([, entry]) => !canConfirmEA || (entry.type === 'ea') === reviewEA).map(([std, entry]) => (
+                {Object.entries(scopeDraft).filter(([, entry]) => !canConfirmScope || (entry.type === 'ea' || entry.type === 'food') === reviewScope).map(([std, entry]) => (
                   <div key={std} className="flex flex-wrap items-start gap-1.5">
                     <span className="w-24 shrink-0 pt-1 text-xs font-medium text-gray-600">{std}</span>
                     <div className="flex flex-1 flex-wrap items-center gap-1">
@@ -864,7 +870,25 @@ function PlanOverview({
                           </button>
                         </span>
                       ))}
-                      {entry.type === 'energy' ? (
+                      {entry.type === 'food' ? (
+                        <select
+                          aria-label={`${std} food-chain category`}
+                          className="max-w-full rounded border border-gray-200 px-2 py-1 text-xs text-gray-700"
+                          value=""
+                          onChange={e => {
+                            const code = e.target.value
+                            if (code && !entry.codes.includes(code)) {
+                              setScopeDraft(prev => ({ ...prev, [std]: { ...entry, codes: [...entry.codes, code] } }))
+                              setScopeError('')
+                            }
+                          }}
+                        >
+                          <option value="" disabled>{entry.codes.length ? 'Add another food-chain category' : 'Select food-chain category'}</option>
+                          {FOOD_CHAIN_CATEGORIES.map(({ code, label }) => (
+                            <option key={code} value={code} disabled={entry.codes.includes(code)}>{label}</option>
+                          ))}
+                        </select>
+                      ) : entry.type === 'energy' ? (
                         <select
                           aria-label={`${std} Energy complexity`}
                           className="h-6 rounded border border-gray-200 px-1 text-xs focus:border-certiva-primary focus:outline-none"
@@ -937,7 +961,7 @@ function PlanOverview({
                         <select
                           className="h-6 rounded border border-gray-200 px-1 text-xs focus:border-certiva-primary focus:outline-none"
                           style={entry.risk ? riskBadgeStyle(entry.risk) : {}}
-                          value={entry.risk ?? (reviewEA ? '' : 'Medium')}
+                          value={entry.risk ?? (reviewScope ? '' : 'Medium')}
                           aria-label={`${std} risk or complexity`}
                           title="Risk/complexity per IAF MD 5:2023 — override if needed"
                           onChange={(e) =>
@@ -947,7 +971,7 @@ function PlanOverview({
                             }))
                           }
                         >
-                          {reviewEA && <option value="" disabled>Choose risk / complexity</option>}
+                          {reviewScope && <option value="" disabled>Choose risk / complexity</option>}
                           {riskOptions(std).map((opt) => (
                             <option key={opt} value={opt}>{opt}</option>
                           ))}
@@ -956,10 +980,11 @@ function PlanOverview({
                     </div>
                   </div>
                 ))}
+                {reviewScope && missingFood && <p className="text-xs text-amber-800">Choose at least one ISO 22000 food-chain category.</p>}
                 <div className="mt-2 flex items-center gap-2">
                   <button
                     type="button"
-                    disabled={savingScope}
+                    disabled={savingScope || (reviewScope && missingFood)}
                     onClick={() => {
                       const flushed = flushNewCodes(scopeDraft)
                       setScopeDraft(flushed)
@@ -970,7 +995,7 @@ function PlanOverview({
                     className="flex items-center gap-1 rounded-lg bg-certiva-primary px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
                   >
                     {savingScope ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
-                    {reviewEA ? 'Confirm EA codes and recalculate days' : 'Save scope'}
+                    {reviewScope ? 'Confirm scope and recalculate days' : 'Save scope'}
                   </button>
                   <button
                     type="button"
@@ -982,7 +1007,7 @@ function PlanOverview({
                   </button>
                   {scopeSaved && (
                     <span className="flex items-center gap-1 text-xs text-green-600">
-                      <Check size={11} /> {reviewEA ? 'Scope confirmed and days recalculated' : 'Saved'}
+                      <Check size={11} /> {reviewScope ? 'Scope confirmed and days recalculated' : 'Saved'}
                     </span>
                   )}
                 </div>
@@ -2650,8 +2675,8 @@ export default function ClientDetailPage({ params }: { params: { id: string } })
     queryFn: () => api.get<AuditSetResponse>(`/audit-sets/${id}`).then((r) => r.data),
   })
 
-  const unresolved = !!savedCase?.scope_suggestions && Object.values(savedCase.scope_suggestions)
-    .filter(row => row.type === 'ea').every(row => !row.codes.length)
+  const eaRows = Object.values(savedCase?.scope_suggestions ?? {}).filter(row => row.type === 'ea')
+  const unresolved = eaRows.length > 0 && eaRows.every(row => !row.codes.length)
   const assist = useQuery<Pick<AuditSetResponse, 'scope_suggestions' | 'provisional_man_day_result' | 'eaAssistUnavailable'> | null>({
     queryKey: ['ea-assist', id, savedCase?.updated_at],
     enabled: unresolved && ['admin', 'planner', 'planner_us'].includes(currentUser?.role ?? ''),

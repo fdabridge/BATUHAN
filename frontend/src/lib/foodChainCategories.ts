@@ -1,0 +1,22 @@
+// Keep the planner's application review and new-client form on the same catalogue.
+export const FOOD_CHAIN_CATEGORIES = [
+  { code: 'AI',   label: 'AI — Farming of animals for meat, milk, eggs or honey' },
+  { code: 'AII',  label: 'AII — Farming of fish and seafood' },
+  { code: 'BI',   label: 'BI — Farming / handling plants other than grains and pulses' },
+  { code: 'BII',  label: 'BII — Farming / handling grains and pulses' },
+  { code: 'BIII', label: 'BIII — Pre-process handling of plant products' },
+  { code: 'C0',   label: 'C0 — Primary conversion of animal products' },
+  { code: 'CI',   label: 'CI — Processing of perishable animal products' },
+  { code: 'CII',  label: 'CII — Processing of perishable plant-based products' },
+  { code: 'CIII', label: 'CIII — Processing of mixed perishable animal and plant products' },
+  { code: 'CIV',  label: 'CIV — Processing of ambient-stable products' },
+  { code: 'D',    label: 'D — Feed and animal-food processing' },
+  { code: 'E',    label: 'E — Catering / food service' },
+  { code: 'FI',   label: 'FI — Retail / wholesale' },
+  { code: 'FII',  label: 'FII — Brokering / trading' },
+  { code: 'G',    label: 'G — Transport and storage services' },
+  { code: 'H',    label: 'H — Provision of food-chain services' },
+  { code: 'I',    label: 'I — Production of packaging material' },
+  { code: 'J',    label: 'J — Production of equipment' },
+  { code: 'K',    label: 'K — Chemical and bio-chemical production' },
+] as const

@@ -6,6 +6,7 @@ import { Check, Loader2, Plus } from 'lucide-react'
 import { useMutation } from '@tanstack/react-query'
 import api from '@/lib/api'
 import { auditTypeLabel } from '@/lib/auditTypes'
+import { FOOD_CHAIN_CATEGORIES } from '@/lib/foodChainCategories'
 import type { AuditSetResponse } from '@/types'
 
 // ── Local types ───────────────────────────────────────────────────────────────
@@ -540,27 +541,7 @@ function Step2({
             <label className={lblCls}>Food chain categories in scope</label>
             <p className="text-xs text-gray-500 mb-2">Select all that apply (ISO 22003-1:2022 Annex B).</p>
             <div className="grid grid-cols-1 gap-1 max-h-52 overflow-y-auto">
-              {[
-                { code: 'AI',   label: 'AI — Farming of animals for meat, milk, eggs or honey' },
-                { code: 'AII',  label: 'AII — Farming of fish and seafood' },
-                { code: 'BI',   label: 'BI — Farming / handling plants other than grains and pulses' },
-                { code: 'BII',  label: 'BII — Farming / handling grains and pulses' },
-                { code: 'BIII', label: 'BIII — Pre-process handling of plant products' },
-                { code: 'C0',   label: 'C0 — Primary conversion of animal products' },
-                { code: 'CI',   label: 'CI — Processing of perishable animal products' },
-                { code: 'CII',  label: 'CII — Processing of perishable plant-based products' },
-                { code: 'CIII', label: 'CIII — Processing of mixed perishable animal and plant products' },
-                { code: 'CIV',  label: 'CIV — Processing of ambient-stable products' },
-                { code: 'D',    label: 'D — Feed and animal-food processing' },
-                { code: 'E',    label: 'E — Catering / food service' },
-                { code: 'FI',   label: 'FI — Retail / wholesale' },
-                { code: 'FII',  label: 'FII — Brokering / trading' },
-                { code: 'G',    label: 'G — Transport and storage services' },
-                { code: 'H',    label: 'H — Provision of food-chain services' },
-                { code: 'I',    label: 'I — Production of packaging material' },
-                { code: 'J',    label: 'J — Production of equipment' },
-                { code: 'K',    label: 'K — Chemical and bio-chemical production' },
-              ].map(cat => (
+              {FOOD_CHAIN_CATEGORIES.map(cat => (
                 <label key={cat.code} className="flex items-center gap-2 cursor-pointer py-0.5">
                   <input type="checkbox"
                     checked={data.fsms_food_chain_categories.includes(cat.code)}

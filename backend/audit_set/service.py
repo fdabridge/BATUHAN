@@ -18,6 +18,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from audit_set.db_models import AuditSet, AuditSetSharedDocument, AuditSetStage, AuditSetStatusEvent
 from audit_set.audit_types import is_surveillance_like_audit_type
 from audit_set.scope_fields import ea_code_from_required_scope
+from calculator.tables import ISO22000_CATEGORY_TIME
 from audit_set.schemas import (
     AuditSetCertUpdateSchema,
     AuditSetCreateSchema,
@@ -726,6 +727,21 @@ def _service_ea_candidates(text: str) -> list[str]:
     return candidates
 
 
+# In "production and sales of industrial, food, feed and pharmaceutical
+# chemicals" the list qualifies one product. It is not evidence that this
+# manufacturer also makes food, makes medicines or trades third-party goods.
+_CHEMICAL_PRODUCTION = re.compile(
+    r"\b(?:production|manufactur(?:e|ing))\s+(?:(?:and|&)\s+sales?\s+)?of\s+"
+    r"(?P<uses>(?:(?:industrial|food|feed|pharmaceutical|food-grade|feed-grade)"
+    r"(?:\s*[,/&]\s*|\s+)(?:and\s+)?){1,8})(?:bio)?chemicals?\b"
+)
+
+
+def _food_code(raw: str) -> str:
+    code = raw.strip().upper()
+    return "C0" if code == "CO" else code
+
+
 def derive_required_scope(
     standards: list[str],
     scope_tr: str | None,
@@ -740,6 +756,9 @@ def derive_required_scope(
       {"ISO 22000": {"type": "food", "codes": ["CI", "CIV"]}, ...}
     """
     haystack = " ".join(f"{scope_tr or ''} {scope_en or ''}".lower().split())
+    chemical_matches = list(_CHEMICAL_PRODUCTION.finditer(haystack))
+    food_chemicals = any(re.search(r"\b(?:food|feed)\b", m["uses"]) for m in chemical_matches)
+    ea_text = _CHEMICAL_PRODUCTION.sub("chemical production", haystack) if food_chemicals else haystack
     app_data = application_data or {}
     result: dict = {}
 
@@ -753,7 +772,9 @@ def derive_required_scope(
                 c for c, kws in _FOOD_CHAIN_KW.items()
                 if any(kw in haystack for kw in kws)
             ]
-            result[iso] = {"type": "food", "codes": codes}
+            if not explicit and food_chemicals:
+                codes.append("K")
+            result[iso] = {"type": "food", "codes": _unique_preserve([_food_code(c) for c in codes])}
 
         elif "13485" in norm:
             codes = [c for c, kws in _MEDICAL_TA_KW.items() if any(kw in haystack for kw in kws)]
@@ -793,7 +814,7 @@ def derive_required_scope(
             else:
                 codes = _unique_preserve([
                     ea for ea, kws in _SCOPE_TO_EA_KW.items()
-                    if any(kw in haystack for kw in kws)
+                    if any(kw in ea_text for kw in kws)
                 ] + _service_ea_candidates(haystack))
 
             # ── Select the correct per-standard EA risk table ──────────────────
@@ -871,29 +892,35 @@ def _in_scope_review(audit_set: AuditSet) -> bool:
 
 def _initial_planning_scope(audit_set: AuditSet) -> dict:
     scope = _scope_for(audit_set)
-    if _in_scope_review(audit_set) and not audit_set.ea_code:
+    if _in_scope_review(audit_set):
         # A fee/date save or automatic calculation is not planner confirmation.
         for entry in scope.values():
-            if entry["type"] == "ea":
+            if entry["type"] == "ea" and not audit_set.ea_code:
+                entry["codes"] = []
+            if entry["type"] == "food" and not (audit_set.application_data or {}).get("fsms_food_chain_categories"):
                 entry["codes"] = []
     return scope
 
 
 def pending_scope_suggestions(audit_set: AuditSet, *, inferred_codes: list[int] | None = None) -> dict | None:
-    """Re-evaluate empty EA rows on read, including applications predating this release."""
-    if not _in_scope_review(audit_set) or audit_set.ea_code:
+    """Propose missing EA and food-chain rows without updating the application."""
+    if not _in_scope_review(audit_set):
         return None
     current = audit_set.required_scope or {}
-    if ea_code_from_required_scope(current):
-        return None
     scope = _scope_for(audit_set)
-    if not any(row["type"] == "ea" for row in scope.values()):
+    has_ea = bool(audit_set.ea_code or ea_code_from_required_scope(current))
+    needs_ea = not has_ea and any(row["type"] == "ea" for row in scope.values())
+    needs_food = any(
+        row["type"] == "food" and not (current.get(iso) or {}).get("codes")
+        for iso, row in scope.items()
+    )
+    if not (needs_ea or needs_food):
         return None
     from calculator.advanced import _category_for_standard
     activity = f"{audit_set.scope_tr or ''} {audit_set.scope_en or ''}"
     standards = {"ISO 9001": "QMS", "ISO 14001": "EMS", "ISO 45001": "OHSMS"}
     for iso, row in scope.items():
-        if row["type"] == "ea":
+        if row["type"] == "ea" and needs_ea:
             # Use the same US rules as the advanced calculator for all activities.
             if not row["codes"] and inferred_codes:
                 row["codes"] = [f"EA {code}" for code in inferred_codes]
@@ -902,7 +929,7 @@ def pending_scope_suggestions(audit_set: AuditSet, *, inferred_codes: list[int] 
                 row.pop("risk", None)
             else:
                 row["risk"] = _category_for_standard(standards[iso], codes, activity)
-        elif iso in current:
+        elif iso in current and (row["type"] != "food" or current[iso].get("codes")):
             scope[iso] = current[iso]
     return scope
 
@@ -929,7 +956,11 @@ def _next_plan_number(db: Session) -> int:
 def preview_pending_calculation(audit_set: AuditSet, scope: dict | None = None) -> dict | None:
     """Use the same engine as confirmation without changing saved days or assignments."""
     scope = scope or pending_scope_suggestions(audit_set)
-    if not scope or any(not row.get("risk") for row in scope.values() if row["type"] == "ea"):
+    if not scope or any(
+        (row["type"] == "ea" and not row.get("risk"))
+        or (row["type"] == "food" and not row.get("codes"))
+        for row in scope.values()
+    ):
         return None
     return _run_calculation(audit_set, scope_override=scope)
 
@@ -1015,18 +1046,13 @@ def _run_calculation(audit_set: AuditSet, *, scope_override: dict | None = None)
         ]
 
         # ── Food chain categories (ISO 22000 / FSSC 22000) ───────────────────────
-        # Priority 1: explicit categories from application form (most precise)
-        # Priority 2: keyword-derived categories from required_scope (for legacy sets)
-        food_cats: list[str] = []
-        if app_data.get("fsms_food_chain_categories"):
-            food_cats = list(app_data["fsms_food_chain_categories"])
-        else:
-            rs = getattr(audit_set, "required_scope", None) or {}
-            for _iso_name, entry in rs.items():
-                if not isinstance(entry, dict):
-                    continue
-                if entry.get("type") == "food":
-                    food_cats.extend(entry.get("codes", []) or [])
+        # Use the same proposed or reviewed rows as the EA risk calculation.
+        # Legacy applications may only have categories in the original form.
+        food_cats = [
+            code for entry in scope.values()
+            if isinstance(entry, dict) and entry.get("type") == "food"
+            for code in _as_list(entry.get("codes"))
+        ] or _as_list(app_data.get("fsms_food_chain_categories"))
 
         form_data = ExtractedFormData(
             org_name=audit_set.company_name or "",
@@ -1324,8 +1350,19 @@ def confirm_ea_scope(
     derived = _scope_for(audit_set)
     scope = {**derived, **(audit_set.required_scope or {})}
     ea_rows = [iso for iso, row in derived.items() if row.get("type") == "ea"]
-    if not ea_rows:
-        raise HTTPException(422, "This application has no EA-classified standards.")
+    food_rows = [iso for iso, row in derived.items() if row.get("type") == "food"]
+    if not ea_rows and not food_rows:
+        raise HTTPException(422, "This application has no EA or food-chain classifications.")
+    for iso in food_rows:
+        # A legacy EA-only request can keep a previously saved category, but
+        # must never silently confirm an inferred one that the planner did not see.
+        entry = submitted.get(iso, (audit_set.required_scope or {}).get(iso)) or {}
+        raw = entry.get("codes")
+        if not isinstance(raw, list) or not raw or any(
+            not isinstance(code, str) or _food_code(code) not in ISO22000_CATEGORY_TIME for code in raw
+        ):
+            raise HTTPException(422, f"Select a valid food-chain category for {iso} before confirming.")
+        scope[iso] = {"type": "food", "codes": _unique_preserve([_food_code(c) for c in raw])}
     for iso in ea_rows:
         entry = submitted.get(iso) or {}
         raw = entry.get("codes")
@@ -1338,17 +1375,25 @@ def confirm_ea_scope(
         if risk not in ("High", "Medium", "Low") and not (iso == "ISO 14001" and risk == "Limited"):
             raise HTTPException(422, f"Choose the risk or complexity level for {iso}.")
         scope[iso] = {"type": "ea", "codes": _split_ea_codes(",".join(raw)), "risk": risk}
+    previous_category, _ = _derived_category_displays(audit_set.required_scope)
     audit_set.required_scope = scope
-    audit_set.ea_code = ea_code_from_required_scope(scope)
+    if ea_rows:
+        audit_set.ea_code = ea_code_from_required_scope(scope)
+    if food_rows and (not audit_set.ea_category or audit_set.ea_category == previous_category):
+        audit_set.ea_category, _ = _derived_category_displays(scope)
     result = _run_calculation(audit_set)
     if not result:
         db.rollback()
         raise HTTPException(422, "Audit days could not be calculated. No scope changes were saved.")
     _apply_calculation(audit_set, result, preserve_overrides=True)
+    reviewed = [f"{iso}: {', '.join(scope[iso]['codes'])}" for iso in ea_rows + food_rows]
+    recommendations = ", ".join(
+        f"{stage.replace('_', ' ')}: {days}" for stage, days in _stage_recommendations(audit_set, result).items()
+    )
     db.add(AuditSetStatusEvent(
         audit_set_id=audit_set.id, from_status=audit_set.workflow_status,
         to_status=audit_set.workflow_status, triggered_by=planner_id,
-        notes=f"EA scope confirmed: {audit_set.ea_code}; recalculated audit days: {result['final_total']}",
+        notes=f"Scope confirmed: {'; '.join(reviewed)}; recommended audit days: {recommendations}",
     ))
     db.commit()
     db.refresh(audit_set)

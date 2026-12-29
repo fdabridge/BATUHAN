@@ -263,7 +263,8 @@ def suggest_ea(
     if not case:
         raise HTTPException(404, "Application not found.")
     rows = pending_scope_suggestions(case)
-    if not rows or any(r["codes"] for r in rows.values() if r["type"] == "ea"):
+    ea_rows = [r for r in (rows or {}).values() if r["type"] == "ea"]
+    if not ea_rows or any(r["codes"] for r in ea_rows):
         return None
     version = case.updated_at
     text = " ".join(s for s in (case.scope_tr, case.scope_en) if s)

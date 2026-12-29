@@ -36,9 +36,9 @@ def review():
     engine.dispose()
 
 
-def make_case(db, employees=9, scope=DAG_SCOPE, standards=None):
+def make_case(db, employees=9, scope=DAG_SCOPE, standards=None, audit_type="initial"):
     case = AuditSet(
-        company_name="Example", plan_number=1000 + employees, audit_type="initial",
+        company_name="Example", plan_number=1000 + employees, audit_type=audit_type,
         submitted_via_portal=True, workflow_status="pending_review",
         standards=standards or ["QMS", "EMS", "OHSMS"], scope_en=scope,
         personnel={"full_time": employees}, scope_integration_level="Medium",
@@ -182,6 +182,110 @@ def test_mixed_standards_and_manual_days_preserved(review):
 
 def payload_for_closed(case):
     return {"expected_updated_at": case.updated_at.isoformat(), "required_scope": case.required_scope}
+
+
+CHEMICAL_SCOPE = "Production and sales of industrial, food, feed and pharmaceutical chemicals"
+
+
+@pytest.mark.parametrize("empty_row", [False, True])
+def test_surveillance_qms_fsms_chemical_review(review, empty_row):
+    db, client, _ = review
+    case = make_case(db, 5, CHEMICAL_SCOPE, ["QMS", "FSMS"], "surveillance_1")
+    if empty_row:
+        case.required_scope = {"ISO 22000": {"type": "food", "codes": []}}
+    case.application_data = {**case.application_data, "fsms_haccp_studies": 2}
+    db.commit()
+    before = case.updated_at
+    preview = client.get(f"/audit-sets/{case.id}").json()
+    assert preview["scope_suggestions"] == {
+        "ISO 9001": {"type": "ea", "codes": ["EA 12"], "risk": "High"},
+        "ISO 22000": {"type": "food", "codes": ["K"]},
+    }
+    assert case.updated_at == before and case.man_day_result is None
+    assert not case.ea_code and case.stages[0].audit_days is None
+    assert preview["provisional_man_day_result"]["standard_results"][1]["fsms_category_codes"] == ["K"]
+    request = {"expected_updated_at": before.isoformat(), "required_scope": preview["scope_suggestions"]}
+    response = client.post(f"/audit-sets/{case.id}/confirm-ea-scope", json=request)
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved["scope_suggestions"] is None
+    assert saved["required_scope"] == preview["scope_suggestions"]
+    assert saved["ea_code"] == "EA 12" and saved["ea_category"] == "ISO 22000: K"
+    assert saved["man_day_result"] == preview["provisional_man_day_result"]
+    assert saved["stages"][0]["stage_type"] == "surveillance"
+    assert saved["stages"][0]["audit_days"] == saved["man_day_result"]["final_surv1"]
+    assert saved["workflow_status"] == "pending_review"
+    assert "ISO 22000: K" in db.query(AuditSetStatusEvent).one().notes
+
+
+def test_fee_save_does_not_confirm_food_or_replace_earlier_ea_selection(review):
+    db, client, _ = review
+    case = make_case(db, scope=CHEMICAL_SCOPE, standards=["QMS", "FSMS"])
+    case.ea_code = "EA 29"
+    db.commit()
+    response = client.put(f"/audit-sets/{case.id}/planning", json={"certification_fee": 400})
+    assert response.status_code == 200, response.text
+    assert case.required_scope["ISO 22000"]["codes"] == []
+    assert case.scope_suggestions["ISO 22000"]["codes"] == ["K"]
+    assert case.scope_suggestions["ISO 9001"]["codes"] == ["EA 29"]
+    assert case.man_day_result is None
+
+
+def test_food_review_preserves_manual_codes_and_overrides_form_for_recalculation(review):
+    db, client, _ = review
+    case = make_case(db, standards=["QMS", "FSMS", "ISMS"])
+    case.application_data = {**case.application_data, "fsms_food_chain_categories": ["FI"]}
+    case.required_scope = {"ISO 22000": {"type": "food", "codes": ["CII"]},
+                           "ISO 27001": {"type": "isms", "codes": ["B"]}}
+    db.commit()
+    rows = client.get(f"/audit-sets/{case.id}").json()["scope_suggestions"]
+    assert rows["ISO 22000"]["codes"] == ["CII"]
+    rows["ISO 22000"]["codes"] = ["ci", "CIII", "CI"]
+    rows["ISO 27001"]["codes"] = ["D"]
+    response = client.post(f"/audit-sets/{case.id}/confirm-ea-scope", json={
+        "expected_updated_at": case.updated_at.isoformat(), "required_scope": rows,
+    })
+    assert response.status_code == 200, response.text
+    assert case.required_scope["ISO 22000"]["codes"] == ["CI", "CIII"]
+    assert case.required_scope["ISO 27001"]["codes"] == ["B"]
+    assert case.application_data["fsms_food_chain_categories"] == ["FI"]
+    assert case.man_day_result["standard_results"][1]["fsms_category_codes"] == ["CI", "CIII"]
+    assert service._run_calculation(case) == case.man_day_result
+
+
+def test_food_only_does_not_request_ea_or_guess_category(review, monkeypatch):
+    from audit_set import ea_assist
+    db, client, _ = review
+    case = make_case(db, scope="Production of industrial chemicals", standards=["FSMS"])
+    monkeypatch.setattr(ea_assist, "suggest_codes", lambda *_: pytest.fail("unexpected AI call"))
+    assert client.post(f"/audit-sets/{case.id}/suggest-ea").json() is None
+    assert case.scope_suggestions["ISO 22000"]["codes"] == []
+    assert case.provisional_man_day_result is None
+    response = client.post(f"/audit-sets/{case.id}/confirm-ea-scope", json={
+        "expected_updated_at": case.updated_at.isoformat(),
+        "required_scope": {"ISO 22000": {"type": "food", "codes": ["K"]}},
+    })
+    assert response.status_code == 200, response.text
+    assert case.ea_code is None and case.scope_suggestions is None
+    assert case.man_day_result["standard_results"][0]["fsms_category_codes"] == ["K"]
+
+
+@pytest.mark.parametrize("codes", [None, [], ["EA 12"], ["K", "invalid"], "K"])
+def test_food_category_required_before_saving_any_scope_changes(review, codes):
+    db, client, _ = review
+    case = make_case(db, scope=CHEMICAL_SCOPE, standards=["QMS", "FSMS"])
+    rows = case.scope_suggestions
+    if codes is None:
+        del rows["ISO 22000"]
+    else:
+        rows["ISO 22000"]["codes"] = codes
+    response = client.post(f"/audit-sets/{case.id}/confirm-ea-scope", json={
+        "expected_updated_at": case.updated_at.isoformat(), "required_scope": rows,
+    })
+    assert response.status_code == 422
+    assert "food-chain category" in response.json()["detail"]
+    assert case.required_scope is None and case.ea_code is None and case.man_day_result is None
+    assert db.query(AuditSetStatusEvent).count() == 0
 
 
 @pytest.mark.parametrize("text,codes", [
