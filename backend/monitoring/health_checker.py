@@ -6,7 +6,7 @@ Checks:
   - Redis connectivity (required for Celery job queue)
   - Disk space on the storage path (warn if <500 MB free)
   - Stuck jobs: any job in STEP_A / STEP_B / STEP_C for >10 minutes
-  - OpenAI API key presence (does NOT make a live API call to save cost)
+  - AI provider configuration (does NOT make a live API call to save cost)
 
 Returns a dict suitable for direct JSON serialisation.
 """
@@ -62,7 +62,11 @@ def _check_disk() -> dict:
 
 
 def _check_api_key() -> dict:
-    """Verify the OpenAI API key is configured (non-empty, non-placeholder)."""
+    """Configuration only: never send a billable health probe."""
+    if getattr(settings, "ifc_us_anthropic_enabled", False):
+        from ai.ifc_us import configured
+        ok = configured(settings)
+        return {"ok": ok, "detail": "US AI configuration present" if ok else "Check US AI key, org and budget window"}
     key = settings.openai_api_key or ""
     ok = bool(key) and not key.startswith("your-")
     return {

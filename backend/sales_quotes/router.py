@@ -202,6 +202,24 @@ def get_case(case_id: str, user: PlatformUser = Depends(require_sales_manager), 
     return _case_out(_owned(case_id, user, db))
 
 
+@router.post("/{case_id}/scope-second-check")
+def scope_second_check(case_id: str, user: PlatformUser = Depends(require_sales_manager),
+                       db: Session = Depends(get_db)):
+    from audit_set.scope_second_check import review
+    from audit_set.service import derive_required_scope
+
+    case = _owned(case_id, user, db)
+    version = case.updated_at
+    application = case.application_data or {}
+    scope = application.get("scope_description") or ""
+    rows = derive_required_scope(application.get("standards") or [], None, scope, None, application)
+    db.rollback()
+    result = review("sales:" + case_id, scope, rows)
+    if _owned(case_id, user, db).updated_at != version:
+        raise HTTPException(409, "Sales case changed. Reload before checking again.")
+    return result
+
+
 @router.post("/{case_id}/calculate")
 def calculate_case(case_id: str, user: PlatformUser = Depends(require_sales_manager), db: Session = Depends(get_db)):
     case = _owned(case_id, user, db)

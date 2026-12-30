@@ -250,6 +250,28 @@ def download_zip(audit_set_id: str, db: Session = Depends(get_db), _: PlatformUs
     )
 
 
+@router.post("/{audit_set_id}/scope-second-check")
+def scope_second_check(audit_set_id: str, db: Session = Depends(get_db),
+                       _: PlatformUser = Depends(require_planner)):
+    from audit_set.scope_second_check import review
+    from audit_set.service import _in_scope_review, _scope_for
+
+    case = get_audit_set(db, audit_set_id)
+    if not case:
+        raise HTTPException(404, "Application not found.")
+    if not _in_scope_review(case):
+        raise HTTPException(409, "This application is not awaiting scope review.")
+    version = case.updated_at
+    scope = " ".join(s for s in (case.scope_tr, case.scope_en) if s)
+    rows = _scope_for(case)
+    db.rollback()
+    result = review("planner:" + audit_set_id, scope, rows)
+    current = get_audit_set(db, audit_set_id)
+    if not current or current.updated_at != version or not _in_scope_review(current):
+        raise HTTPException(409, "Application changed. Reload before checking again.")
+    return result
+
+
 @router.post("/{audit_set_id}/suggest-ea")
 def suggest_ea(
     audit_set_id: str,

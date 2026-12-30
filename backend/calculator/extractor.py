@@ -1,6 +1,6 @@
 """
 BATUHAN — Audit Time Calculator: AI Extractor
-Uses OpenAI to read uploaded application form(s) and extract all structured
+Uses the selected model to read uploaded application form(s) and extract all structured
 data needed for the audit time calculation.
 
 The sector classification tables are embedded directly in the system prompt
@@ -144,7 +144,7 @@ def extract_form_data(document_texts: list[dict[str, str]]) -> ExtractedFormData
     if not user_content.strip():
         raise ValueError("No readable text found in uploaded documents.")
 
-    logger.info(f"Sending {len(document_texts)} document(s) to OpenAI for extraction "
+    logger.info(f"Sending {len(document_texts)} document(s) to {settings.ai_fast_model} for extraction "
                 f"({sum(len(d['text']) for d in document_texts)} chars total)")
 
     response = client.messages.create(

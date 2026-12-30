@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation'
 import { ArrowLeft, ChevronDown, ChevronRight, Download, Loader2, Pencil, Check, Sparkles, Trash2 } from 'lucide-react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import api from '@/lib/api'
+import { ScopeSecondCheck } from '@/components/ui/ScopeSecondCheck'
 import { auditTypeLabel, isSurveillanceWorkflowAudit } from '@/lib/auditTypes'
 import { FOOD_CHAIN_CATEGORIES } from '@/lib/foodChainCategories'
 import { useAuth } from '@/lib/auth'
@@ -799,6 +800,11 @@ function PlanOverview({
               )}
             </div>
 
+            {!scopeEditing && ['admin', 'planner', 'planner_us'].includes(userRole)
+              && data.submitted_via_portal && ['pending_review', 'in_planning'].includes(data.workflow_status ?? '')
+              && ['draft', 'planning'].includes(data.status) && Object.values(rs).some(row => row.type !== 'energy') && (
+              <ScopeSecondCheck key={auditSetId + data.updated_at} endpoint={`/audit-sets/${auditSetId}`} />
+            )}
             {suggestions && !scopeEditing && (
               <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
                 <p>{preview

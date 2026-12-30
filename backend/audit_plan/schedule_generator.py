@@ -1,6 +1,6 @@
 """
 BATUHAN — Audit Plan: Schedule Generator
-Calls OpenAI to produce a structured hourly schedule from the template
+Calls the selected model to produce a structured hourly schedule from the template
 context and the hardcoded CLAUSE_MAP.
 """
 
@@ -725,8 +725,7 @@ INSTRUCTIONS:
 - Submit the complete schedule using the submit_audit_schedule tool."""
 
     logger.info(
-        f"[AuditPlan] Calling OpenAI for schedule | org='{ctx.org_name}' "
-        f"standards={ctx.standards} type='{ctx.audit_type}' dates='{ctx.audit_dates}'"
+        f"[AuditPlan] Requesting schedule | model={settings.ai_model} standards={ctx.standards}"
     )
 
     _MAX_ATTEMPTS = 2
@@ -750,7 +749,7 @@ INSTRUCTIONS:
             if not _is_retryable_ai_error(exc):
                 raise
             logger.warning(
-                "[AuditPlan] Temporary OpenAI API failure (attempt %s/%s): %s",
+                "[AuditPlan] Temporary AI API failure (attempt %s/%s): %s",
                 attempt, _MAX_ATTEMPTS, exc,
             )
             if attempt == _MAX_ATTEMPTS:

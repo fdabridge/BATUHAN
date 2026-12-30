@@ -77,6 +77,25 @@ def test_sales_case_is_private_and_does_not_create_operational_records(client):
     assert http.get("/sales-quotations").status_code == 403
 
 
+def test_second_check_only_owner_no_case_change(client, monkeypatch):
+    from audit_set import scope_second_check
+    http, app = client
+    case = http.post("/sales-quotations", json=application()).json()
+    url = f"/sales-quotations/{case['id']}"
+    calls = []
+    def inspect(key, scope, rows):
+        calls.append(scope)
+        return list(rows)
+    monkeypatch.setattr(scope_second_check, "review", inspect)
+    assert http.post(url + "/scope-second-check").json() == ["ISO 9001", "ISO 14001"]
+    assert http.get(url).json() == case
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id="other", role="sales_manager")
+    assert http.post(url + "/scope-second-check").status_code == 404
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id="planner", role="planner")
+    assert http.post(url + "/scope-second-check").status_code == 403
+    assert calls == [application()["scope_description"]]
+
+
 def test_full_calculate_quote_reject_and_approve_flow(client):
     http, _ = client
     case = http.post("/sales-quotations", json=application()).json()

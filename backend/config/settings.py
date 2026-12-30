@@ -4,7 +4,7 @@ All settings loaded from environment variables. Never hardcode secrets.
 """
 
 from functools import lru_cache
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,10 +17,17 @@ class Settings(BaseSettings):
     )
 
     # -----------------------------------------------------------------------
-    # OpenAI
+    # AI. US cutover is explicit; never borrow the legacy or another tenant's key.
     # -----------------------------------------------------------------------
     openai_api_key: str = ""
     anthropic_api_key: str = Field(default="", repr=False)
+    ifc_us_anthropic_enabled: bool = False
+    ifc_us_anthropic_api_key: str = Field(default="", repr=False)
+    ifc_us_anthropic_org_id: str = ""
+    ifc_us_ai_cycle_start: int = 0  # UTC Unix seconds; no automatic rollover
+    ifc_us_ai_cycle_end: int = 0
+    ifc_us_ai_budget_cents: int = 0
+    ifc_us_ai_other_forecast_cents: int = -1  # Must explicitly account for other shared usage.
     scope_review_model: str = "claude-haiku-4-5-20251001"
     ai_model: str = "gpt-6-sol"
     ai_fast_model: str = "gpt-6-luna"
@@ -28,11 +35,18 @@ class Settings(BaseSettings):
     ai_max_tokens: int = 8192
     ai_temperature: float = 0.2  # Low temperature for factual audit writing
     ai_reasoning_effort: str = "medium"
-    # Vera — authenticated, read-only portal assistant.  Vera deliberately
-    # uses the inexpensive fast model and keeps responses short.
+    # Vera — authenticated, read-only portal assistant with a short output limit.
     vera_model: str = "gpt-6-luna"
     vera_max_output_tokens: int = 650
     vera_daily_question_limit: int = 100
+
+    @model_validator(mode="after")
+    def select_us_model(self):
+        if self.ifc_us_anthropic_enabled:
+            from ai.ifc_us import MODEL
+            self.ai_model = self.ai_fast_model = self.ai_escalation_model = MODEL
+            self.vera_model = self.scope_review_model = MODEL
+        return self
 
     # -----------------------------------------------------------------------
     # Application

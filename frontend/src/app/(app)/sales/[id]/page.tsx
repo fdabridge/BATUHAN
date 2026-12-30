@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { useParams } from 'next/navigation'
 import { ArrowLeft, Calculator, CheckCircle2, Download, FileText, Loader2, RotateCcw, XCircle } from 'lucide-react'
 import api from '@/lib/api'
+import { ScopeSecondCheck } from '@/components/ui/ScopeSecondCheck'
 import { useAuth } from '@/lib/auth'
 
 interface DayLine { key: string; label: string; recommended_days: number; quoted_days: number; override_reason: string }
@@ -173,6 +174,7 @@ export default function SalesQuotationCasePage() {
 
       {error && <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}</div>}
 
+      <ScopeSecondCheck key={params.id} endpoint={`/sales-quotations/${params.id}`} />
       {!data.calculation_result ? (
         <section className="rounded-xl border border-gray-100 bg-white p-6">
           <h2 className="text-lg font-semibold">1. Calculate the full audit cycle</h2><p className="mt-1 text-sm text-gray-500">The controlled calculator will classify the scope, calculate each standard separately, and return initial, surveillance, and recertification durations.</p>

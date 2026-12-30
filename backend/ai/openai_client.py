@@ -1,8 +1,8 @@
-"""OpenAI Responses API adapter used by Certiva's AI workflows.
+"""Message adapter for Certiva's AI workflows.
 
 The application historically called a message-style SDK directly from many
 features.  This adapter keeps that small internal interface stable while the
-actual provider is OpenAI's Responses API.  It deliberately uses stateless
+default provider is OpenAI's Responses API.  It deliberately uses stateless
 requests (``store=False``) because audit inputs can contain confidential client
 information.
 """
@@ -165,6 +165,15 @@ class _Messages:
         tool_choice: dict[str, Any] | None = None,
         **_: Any,
     ) -> AIMessage:
+        from config.settings import get_settings
+        settings = get_settings()
+        if getattr(settings, "ifc_us_anthropic_enabled", False):
+            from ai.ifc_us import complete
+            return complete(
+                settings, messages=_normalise_messages(messages), system=system,
+                max_tokens=max_tokens, tools=tools, tool_choice=tool_choice,
+                effort="low" if self._owner.reasoning_effort == "low" else "medium",
+            )
         client = self._owner._get_client()
         request: dict[str, Any] = {
             "model": model,

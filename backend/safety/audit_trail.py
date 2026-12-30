@@ -46,7 +46,7 @@ def build_audit_trail(job_id: str) -> dict:
         "job_id": job_id,
         "system": "BATUHAN",
         "prompt_version": settings.prompt_version,
-        "ai_provider": "openai",
+        "ai_provider": "anthropic" if getattr(settings, "ifc_us_anthropic_enabled", False) else "openai",
         "ai_model": settings.ai_model,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }

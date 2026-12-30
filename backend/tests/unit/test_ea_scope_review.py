@@ -58,6 +58,28 @@ def payload(case):
     return {"expected_updated_at": case.updated_at.isoformat(), "required_scope": rows}
 
 
+def test_second_check_planner_only_read_only_and_stale_safe(review, monkeypatch):
+    from audit_set import scope_second_check
+    db, client, actor = review
+    case = make_case(db)
+    url = f"/audit-sets/{case.id}/scope-second-check"
+    actor.role = "auditor"
+    assert client.post(url).status_code == 403
+    actor.role = "planner"
+    before = case.updated_at
+    monkeypatch.setattr(scope_second_check, "review", lambda key, scope, rows: list(rows))
+    assert client.post(url).json() == ["ISO 9001", "ISO 14001", "ISO 45001"]
+    assert case.updated_at == before and case.ea_code is None and not case.man_day_result
+
+    def concurrent_edit(*args):
+        case.workflow_status = "fr218_complete"
+        db.commit()
+        return []
+    monkeypatch.setattr(scope_second_check, "review", concurrent_edit)
+    assert client.post(url).status_code == 409
+    assert client.post(url).status_code == 409
+
+
 @pytest.mark.parametrize("employees", [9, 13])
 def test_dag_review_and_recalculation(review, employees):
     db, client, _ = review

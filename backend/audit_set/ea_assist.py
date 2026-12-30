@@ -24,6 +24,14 @@ FORMAT = {
 
 
 def _classify(scope: str, settings) -> list[int]:
+    if getattr(settings, "ifc_us_anthropic_enabled", False):
+        from ai.ifc_us import complete
+        answer = complete(
+            settings, max_tokens=1024, system=SYSTEM, schema=FORMAT, effort="low",
+            messages=[{"role": "user", "content": json.dumps(
+                {"scope": scope, "catalogue": EA_CODE_NAMES}, ensure_ascii=False)}],
+        )
+        return _validate(scope, json.loads(answer.content[0].text)["matches"])
     response = httpx.post(
         "https://api.anthropic.com/v1/messages",
         headers={"x-api-key": settings.anthropic_api_key, "anthropic-version": "2023-06-01"},
@@ -38,6 +46,10 @@ def _classify(scope: str, settings) -> list[int]:
     if result["stop_reason"] != "end_turn":
         raise ValueError("Incomplete classification")
     matches = json.loads(next(b["text"] for b in result["content"] if b["type"] == "text"))["matches"]
+    return _validate(scope, matches)
+
+
+def _validate(scope: str, matches) -> list[int]:
     if not isinstance(matches, list) or len(matches) > 8:
         raise ValueError("Invalid classification")
     codes = []
@@ -53,7 +65,7 @@ def _classify(scope: str, settings) -> list[int]:
 def suggest_codes(case_id: str, scope: str) -> list[int] | None:
     """One bounded request per case/scope. Never retry on a page refresh or Redis failure."""
     settings = get_settings()
-    if not settings.anthropic_api_key:
+    if not getattr(settings, "ifc_us_anthropic_enabled", False) and not settings.anthropic_api_key:
         return None
     if not scope.strip() or len(scope) > 4000:
         return []
